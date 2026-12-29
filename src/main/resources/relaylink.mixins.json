@@ -1,0 +1,22 @@
+{
+  "required": true,
+  "package": "io.relaylink.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "ConnectScreenAccessor",
+    "ConnectionListenerAccessor",
+    "DisconnectedScreenMixin",
+    "IntegratedServerAccessor",
+    "IntegratedServerMaxPlayersMixin",
+    "IntegratedServerPauseMixin",
+    "KeepAliveTimeoutMixin",
+    "LoginListenerAccessor",
+    "NetworkTuningMixin",
+    "ServerCompressionMixin",
+    "ServerPlayerPvpMixin",
+    "SkinProfileMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

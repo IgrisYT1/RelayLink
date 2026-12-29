@@ -1,0 +1,14 @@
+{
+  "required": true,
+  "package": "io.relaylink.mixin.e4mc",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "E4mcDialtoneChannelMixin",
+    "E4mcDialtoneServerChannelMixin",
+    "E4mcEndpointMixin",
+    "E4mcMessageMixin",
+    "E4mcQuiclimeTuningMixin",
+    "E4mcSessionMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

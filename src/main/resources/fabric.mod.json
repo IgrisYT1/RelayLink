@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "${mod_id}",
+  "version": "${version}+mc${minecraft_version}",
+  "name": "${mod_name}",
+  "description": "Host and join Minecraft worlds with up to 100 players via the built-in free cloud relay (e4mc) or direct connections — with friends, custom invites, host permissions, and automatic reconnect.",
+  "authors": ["IgrisGaming"],
+  "contact": {
+    "homepage": "https://github.com/IgrisYT1",
+    "sources": "https://github.com/IgrisYT1",
+    "issues": "https://github.com/IgrisYT1"
+  },
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["io.relaylink.RelayLinkMod"]
+  },
+  "mixins": ["relaylink.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.17.0",
+    "minecraft": "${minecraft_dep}",
+    "java": ">=${java_version}",
+    "fabric-api": "*"
+  },
+  "icon": "assets/relaylink/icon.png"
+}

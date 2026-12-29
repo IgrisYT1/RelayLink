@@ -1,0 +1,209 @@
+plugins {
+    id 'net.fabricmc.fabric-loom-remap' version "${loom_version}" apply false
+    id 'net.fabricmc.fabric-loom' version "${loom_version}" apply false
+}
+
+def selectedMc = (findProperty('mc') ?: property('default_mc')).toString().trim()
+def profileFile = file("versions/${selectedMc}.properties")
+if (!profileFile.exists()) {
+    throw new GradleException("Unknown Minecraft version profile '${selectedMc}'. Expected ${profileFile}")
+}
+
+def profile = new Properties()
+profileFile.withInputStream { profile.load(it) }
+
+def mcVersion = profile.getProperty('minecraft_version')
+def mcDep = profile.getProperty('minecraft_dep')
+def fabricApiVersion = profile.getProperty('fabric_api_version')
+def targetJava = Integer.parseInt(profile.getProperty('java_version'))
+def isObfuscated = Boolean.parseBoolean(profile.getProperty('obfuscated'))
+def e4mcVersion = profile.getProperty('e4mc_version', '').trim()
+def hasE4mc = !e4mcVersion.isEmpty()
+
+println "[RelayLink] Configuring build for Minecraft ${mcVersion} (obfuscated=${isObfuscated}, Java=${targetJava}, cloudRelay=${hasE4mc ? e4mcVersion : 'none'})"
+
+apply plugin: isObfuscated ? 'net.fabricmc.fabric-loom-remap' : 'net.fabricmc.fabric-loom'
+
+version = "${project.mod_version}+mc${mcVersion}"
+group = 'io.relaylink'
+base { archivesName = "relaylink-fabric-${mcVersion}" }
+
+// Isolate build outputs per Minecraft version so artifacts never overwrite each other.
+layout.buildDirectory = layout.projectDirectory.dir("build/${mcVersion}")
+
+repositories {
+    mavenCentral()
+    if (hasE4mc) {
+        exclusiveContent {
+            forRepository { maven { url = 'https://api.modrinth.com/maven' } }
+            filter { includeGroup 'maven.modrinth' }
+        }
+    }
+}
+
+def compatName = profile.getProperty('compat', isObfuscated ? 'v1_21' : 'v26')
+def compatJavaDir = file("compat/${compatName}/src/main/java")
+if (compatJavaDir.exists()) {
+    sourceSets.main.java.srcDir(compatJavaDir)
+}
+
+def apiCompatName = profile.getProperty('api_compat', '')
+if (apiCompatName) {
+    def apiCompatDir = file("compat/${apiCompatName}/src/main/java")
+    if (apiCompatDir.exists()) {
+        sourceSets.main.java.srcDir(apiCompatDir)
+    }
+}
+
+if (hasE4mc) {
+    sourceSets.main.java.srcDir(file('compat/e4mc/src/main/java'))
+    sourceSets.main.resources.srcDir(file('compat/e4mc/src/main/resources'))
+} else {
+    sourceSets.main.java.srcDir(file('compat/no_e4mc/src/main/java'))
+}
+
+// Allow optional per-version override sources under versions/<mc>/src/main/java without duplicating shared code.
+def overrideJavaDir = file("versions/${mcVersion}/src/main/java")
+if (overrideJavaDir.exists()) {
+    sourceSets.main.java.srcDir(overrideJavaDir)
+}
+
+configurations {
+    originalE4mc
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${mcVersion}"
+    if (isObfuscated) {
+        mappings loom.officialMojangMappings()
+        modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+        modImplementation include("net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}")
+        if (hasE4mc) {
+            modImplementation "maven.modrinth:e4mc:${e4mcVersion}"
+            originalE4mc("maven.modrinth:e4mc:${e4mcVersion}") { transitive = false }
+        }
+    } else {
+        implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+        implementation include("net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}")
+        if (hasE4mc) {
+            implementation "maven.modrinth:e4mc:${e4mcVersion}"
+            originalE4mc("maven.modrinth:e4mc:${e4mcVersion}") { transitive = false }
+        }
+    }
+
+    // Shared pure-Java 21 protocol, gate, friends, invites, permissions, and reconnect engine.
+    implementation project(':protocol')
+    include project(':protocol')
+
+    testImplementation 'org.junit.jupiter:junit-jupiter-api:5.12.2'
+    testRuntimeOnly 'org.junit.jupiter:junit-platform-launcher:1.12.2'
+}
+
+// Strip e4mc's ServerLoginPacketListenerImplMixin so RelayLink runs cleanly alongside Krypton.
+if (hasE4mc) {
+    def bundledE4mc = tasks.register('bundledE4mc', Zip) {
+        from { zipTree(configurations.originalE4mc.singleFile) }
+        archiveFileName = "e4mc-${e4mcVersion}-relaylink.jar"
+        destinationDirectory = layout.buildDirectory.dir('bundled')
+        preserveFileTimestamps = false
+        filesMatching('e4mc.mixins.json') {
+            filter { line -> line.contains('"ServerLoginPacketListenerImplMixin"') ? null : line }
+        }
+    }
+    if (isObfuscated) {
+        tasks.named('remapJar') {
+            nestedJars.from(bundledE4mc)
+        }
+    } else {
+        // Unobfuscated Loom builds use a plain Jar task: nest the Krypton-safe e4mc jar and register it in fabric.mod.json.
+        def nestedEntryPath = "META-INF/jars/e4mc-${e4mcVersion}-relaylink.jar"
+        tasks.named('jar') {
+            dependsOn(bundledE4mc)
+            from(bundledE4mc) {
+                into('META-INF/jars')
+            }
+            doLast {
+                def targetJar = archiveFile.get().asFile
+                def tempJar = new File(targetJar.parentFile, targetJar.name + '.tmp')
+                def zipIn = new java.util.zip.ZipFile(targetJar)
+                def zipOut = new java.util.zip.ZipOutputStream(new FileOutputStream(tempJar))
+                try {
+                    def entries = zipIn.entries()
+                    while (entries.hasMoreElements()) {
+                        def entry = entries.nextElement()
+                        zipOut.putNextEntry(new java.util.zip.ZipEntry(entry.name))
+                        if (entry.name == 'fabric.mod.json') {
+                            def json = new groovy.json.JsonSlurper().parse(zipIn.getInputStream(entry))
+                            def jars = json.jars instanceof List ? new ArrayList(json.jars) : []
+                            if (!jars.any { it.file == nestedEntryPath }) {
+                                jars.add([file: nestedEntryPath])
+                            }
+                            json.jars = jars
+                            zipOut.write(groovy.json.JsonOutput.toJson(json).getBytes('UTF-8'))
+                        } else {
+                            zipIn.getInputStream(entry).transferTo(zipOut)
+                        }
+                        zipOut.closeEntry()
+                    }
+                } finally {
+                    zipOut.close()
+                    zipIn.close()
+                }
+                if (!targetJar.delete() || !tempJar.renameTo(targetJar)) {
+                    throw new GradleException("Failed to update nested jars metadata in ${targetJar}")
+                }
+            }
+        }
+    }
+}
+
+processResources {
+    inputs.property 'version', project.mod_version
+    inputs.property 'mod_id', project.mod_id
+    inputs.property 'mod_name', project.mod_name
+    inputs.property 'minecraft_version', mcVersion
+    inputs.property 'minecraft_dep', mcDep
+    inputs.property 'java_version', targetJava.toString()
+    inputs.property 'has_e4mc', hasE4mc.toString()
+    filesMatching('fabric.mod.json') {
+        expand(
+                version: project.mod_version,
+                mod_id: project.mod_id,
+                mod_name: project.mod_name,
+                minecraft_version: mcVersion,
+                minecraft_dep: mcDep,
+                java_version: targetJava.toString()
+        )
+        if (hasE4mc) {
+            filter { line ->
+                line.replace('"mixins": ["relaylink.mixins.json"]',
+                        '"mixins": ["relaylink.mixins.json", "relaylink.e4mc.mixins.json"]')
+            }
+        }
+    }
+}
+
+java {
+    sourceCompatibility = JavaVersion.toVersion(targetJava)
+    targetCompatibility = JavaVersion.toVersion(targetJava)
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = targetJava
+    options.encoding = 'UTF-8'
+}
+
+test {
+    useJUnitPlatform()
+}
+
+tasks.register('copyDist', Copy) {
+    dependsOn tasks.named('build')
+    if (isObfuscated) {
+        from(tasks.named('remapJar').flatMap { it.archiveFile })
+    } else {
+        from(tasks.named('jar').flatMap { it.archiveFile })
+    }
+    into layout.projectDirectory.dir('dist')
+    rename { "relaylink-fabric-${mcVersion}-${project.mod_version}.jar" }
+}
