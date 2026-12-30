@@ -9,6 +9,7 @@ import io.relaylink.protocol.FriendEntry;
 import io.relaylink.protocol.HostPermissions;
 import io.relaylink.protocol.Permission;
 import io.relaylink.protocol.auth.PasswordAuthGate;
+import io.relaylink.util.RelayLinkIo;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -19,10 +20,9 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.fabricmc.loader.api.FabricLoader;
@@ -59,13 +59,16 @@ public final class RelayLinkData {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("relaylink.json");
-    private static final ScheduledExecutorService WRITER = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "relaylink-config-writer");
-        t.setDaemon(true);
-        return t;
-    });
     private static final AtomicBoolean SAVE_SCHEDULED = new AtomicBoolean(false);
     private static final Object FILE_LOCK = new Object();
+
+    static {
+        RelayLinkIo.registerFlushHook(() -> {
+            if (SAVE_SCHEDULED.getAndSet(false)) {
+                saveNow();
+            }
+        });
+    }
 
     private List<FriendEntry> friends = new ArrayList<>();
     private @Nullable LastWorld lastWorld;
@@ -73,6 +76,7 @@ public final class RelayLinkData {
     private boolean crackedPasswordEnabled;
     private String crackedPassword = "";
     private boolean fastP2pEnabled;
+    private boolean adaptiveDistance = true;
     private boolean pvpEnabled = true;
     private String defaultGameMode = "SURVIVAL";
     private boolean onlineMode;
@@ -87,6 +91,15 @@ public final class RelayLinkData {
     private static volatile @Nullable HostPermissions runtimePermissions;
 
     private RelayLinkData() {}
+
+    public static synchronized boolean isAdaptiveDistance() {
+        return instance.adaptiveDistance;
+    }
+
+    public static synchronized void setAdaptiveDistance(boolean enabled) {
+        instance.adaptiveDistance = enabled;
+        scheduleSave();
+    }
 
     public static synchronized boolean isFastP2pEnabled() {
         return instance.fastP2pEnabled;
@@ -112,7 +125,7 @@ public final class RelayLinkData {
 
     public static synchronized void setDefaultGameMode(String mode) {
         if (mode != null && !mode.isBlank()) {
-            instance.defaultGameMode = mode.trim().toUpperCase(java.util.Locale.ROOT);
+            instance.defaultGameMode = mode.trim().toUpperCase(Locale.ROOT);
             scheduleSave();
         }
     }
@@ -394,6 +407,20 @@ public final class RelayLinkData {
                 if (data != null) {
                     if (data.friends == null) {
                         data.friends = new ArrayList<>();
+                    } else {
+                        data.friends.removeIf(f -> f == null || f.name == null || f.name.isBlank());
+                        for (FriendEntry f : data.friends) {
+                            f.name = f.name.trim();
+                            if (f.status == null) {
+                                f.status = FriendEntry.Status.FRIEND;
+                            }
+                            if (f.alias == null) {
+                                f.alias = "";
+                            }
+                            if (f.note == null) {
+                                f.note = "";
+                            }
+                        }
                     }
                     if (data.permissions == null) {
                         data.permissions = new PersistedPermissions();
@@ -413,7 +440,7 @@ public final class RelayLinkData {
                     if (data.simulationDistance < 4 || data.simulationDistance > 12) {
                         data.simulationDistance = 6;
                     }
-                    if (data.compressionThreshold == 0) {
+                    if (data.compressionThreshold == 0 || data.compressionThreshold < -1 || data.compressionThreshold > 2048) {
                         data.compressionThreshold = 256;
                     }
                     return data;
@@ -427,7 +454,7 @@ public final class RelayLinkData {
 
     private static void scheduleSave() {
         if (SAVE_SCHEDULED.compareAndSet(false, true)) {
-            WRITER.schedule(() -> {
+            RelayLinkIo.ioWriter().schedule(() -> {
                 SAVE_SCHEDULED.set(false);
                 saveNow();
             }, 500, TimeUnit.MILLISECONDS);

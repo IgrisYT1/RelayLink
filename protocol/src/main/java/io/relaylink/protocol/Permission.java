@@ -69,15 +69,32 @@ public enum Permission {
         }
 
         public static Role fromName(String raw) {
+            Role parsed = parseOptional(raw);
+            return parsed != null ? parsed : GUEST;
+        }
+
+        /** Parses a role name, display name, or common alias; returns {@code null} if unrecognized. */
+        public static Role parseOptional(String raw) {
             if (raw == null || raw.isBlank()) {
-                return GUEST;
+                return null;
+            }
+            String clean = raw.trim().toLowerCase(java.util.Locale.ROOT);
+            switch (clean) {
+                case "mod", "moderator" -> { return MODERATOR; }
+                case "cohost", "co-host", "co_host" -> { return CO_HOST; }
+                case "trust", "trusted" -> { return TRUSTED; }
+                case "mem", "member" -> { return MEMBER; }
+                case "guest" -> { return GUEST; }
+                case "ban", "banned" -> { return BANNED; }
+                case "owner" -> { return OWNER; }
+                default -> {}
             }
             for (Role r : values()) {
-                if (r.name().equalsIgnoreCase(raw) || r.displayName.equalsIgnoreCase(raw)) {
+                if (r.name().equalsIgnoreCase(clean) || r.displayName.equalsIgnoreCase(clean)) {
                     return r;
                 }
             }
-            return GUEST;
+            return null;
         }
     }
 }

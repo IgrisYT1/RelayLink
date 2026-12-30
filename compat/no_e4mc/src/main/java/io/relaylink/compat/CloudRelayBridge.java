@@ -23,6 +23,14 @@ public final class CloudRelayBridge {
         return null;
     }
 
+    public static int retryAttempt() {
+        return 0;
+    }
+
+    public static long retryCountdownSeconds() {
+        return 0L;
+    }
+
     public static void activate() {}
 
     public static void tick(boolean active) {}

@@ -71,8 +71,10 @@ public final class ReconnectPolicy {
             nextRetryAtMs = 0L;
             return false;
         }
-        long exp = Math.min(attempts - 1, 16);
-        long delay = Math.min(maxDelayMs, baseDelayMs * (1L << exp));
+        long delay = baseDelayMs;
+        for (int i = 1; i < attempts && delay < maxDelayMs; i++) {
+            delay = delay > maxDelayMs / 2L ? maxDelayMs : delay * 2L;
+        }
         state = State.RECONNECTING;
         nextRetryAtMs = nowMs + delay;
         return true;

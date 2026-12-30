@@ -168,6 +168,12 @@ public final class HostPermissions {
         return playerRoles.getOrDefault(key, Permission.Role.GUEST);
     }
 
+    private int rolesRevision;
+
+    public synchronized int rolesRevision() {
+        return rolesRevision;
+    }
+
     public synchronized void setRole(String playerName, Permission.Role role) {
         if (playerName == null || playerName.isBlank() || role == null || role == Permission.Role.OWNER) {
             return;
@@ -183,6 +189,7 @@ public final class HostPermissions {
         } else {
             playerRoles.put(key, role);
         }
+        rolesRevision++;
     }
 
     public synchronized Map<String, Permission.Role> allRoles() {
@@ -198,13 +205,18 @@ public final class HostPermissions {
         String key = normalize(playerName);
         bans.put(key, new BanEntry(playerName.trim(), reason == null ? "Banned by host" : reason, now, expires));
         playerRoles.remove(key);
+        rolesRevision++;
     }
 
     public synchronized boolean unban(String playerName) {
         if (playerName == null) {
             return false;
         }
-        return bans.remove(normalize(playerName)) != null;
+        boolean removed = bans.remove(normalize(playerName)) != null;
+        if (removed) {
+            rolesRevision++;
+        }
+        return removed;
     }
 
     public synchronized boolean isBanned(String playerName) {

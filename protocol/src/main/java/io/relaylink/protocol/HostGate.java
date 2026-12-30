@@ -122,6 +122,18 @@ public final class HostGate {
         return primaryInvite;
     }
 
+    /** Updates an unused primary invite immediately when the host changes the default join role. */
+    public synchronized InviteRecord syncPrimaryInviteRole() {
+        Permission.Role target = permissions.defaultInviteRole();
+        if (primaryInvite == null || !primaryInvite.isActive(System.currentTimeMillis())) {
+            primaryInvite = invites.createSingleUse(hostName, target);
+        } else if (primaryInvite.grantedRole != target && primaryInvite.usedCount() == 0) {
+            primaryInvite.revoke();
+            primaryInvite = invites.createSingleUse(hostName, target);
+        }
+        return primaryInvite;
+    }
+
     public synchronized String secret() {
         return primaryInvite().secret;
     }
@@ -288,6 +300,30 @@ public final class HostGate {
         }
         waiting.forEach(f -> f.complete(Decision.ID_USED));
         return fresh;
+    }
+
+    /** Revokes a single invite and immediately rejects any pending requests using it. */
+    public boolean revokeInvite(String id) {
+        List<CompletableFuture<Decision>> waiting;
+        boolean revoked;
+        synchronized (this) {
+            revoked = invites.revoke(id);
+            waiting = revoked ? drainUsingInvite(id) : List.of();
+        }
+        waiting.forEach(f -> f.complete(Decision.ID_USED));
+        return revoked;
+    }
+
+    /** Revokes all invites and immediately rejects any pending requests waiting on them. */
+    public int revokeAllInvites() {
+        List<CompletableFuture<Decision>> waiting;
+        int count;
+        synchronized (this) {
+            count = invites.revokeAll();
+            waiting = drainAll();
+        }
+        waiting.forEach(f -> f.complete(Decision.ID_USED));
+        return count;
     }
 
     public synchronized void forget(String name) {

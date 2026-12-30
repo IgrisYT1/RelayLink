@@ -3,6 +3,7 @@ package io.relaylink.net;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
@@ -40,7 +41,7 @@ public final class PortMapper {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2))
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
             .build();
     private static final Pattern LOCATION_HEADER = Pattern.compile("(?im)^LOCATION:\\s*(\\S+)\\s*$");
     private static final Pattern WAN_IP_SERVICE = Pattern.compile(
@@ -390,6 +391,9 @@ public final class PortMapper {
         }
         try {
             URI descUri = URI.create(location);
+            if (!isSafeUpnpUri(descUri)) {
+                return fail(Protocol.UPNP_IGD, "UPnP location is not a private LAN HTTP endpoint", true);
+            }
             HttpRequest descReq = HttpRequest.newBuilder(descUri)
                     .timeout(Duration.ofMillis(Math.max(800, timeoutMs)))
                     .GET()
@@ -409,7 +413,11 @@ public final class PortMapper {
             if (!cm.find()) {
                 return fail(Protocol.UPNP_IGD, "UPnP service missing controlURL", true);
             }
-            String controlUrl = descUri.resolve(cm.group(1).trim()).toString();
+            URI controlUri = descUri.resolve(cm.group(1).trim());
+            if (!isSafeUpnpUri(controlUri) || !sameResolvedHost(descUri.getHost(), controlUri.getHost())) {
+                return fail(Protocol.UPNP_IGD, "UPnP control URL is not on the discovered router", true);
+            }
+            String controlUrl = controlUri.toString();
 
             String extIp = upnpGetExternalIp(controlUrl, serviceType, timeoutMs);
             if (extIp == null) {
@@ -477,7 +485,14 @@ public final class PortMapper {
                 }
                 Matcher m = LOCATION_HEADER.matcher(body);
                 if (m.find()) {
-                    return m.group(1).trim();
+                    String location = m.group(1).trim();
+                    try {
+                        if (isSafeUpnpUri(URI.create(location), resp.getAddress())) {
+                            return location;
+                        }
+                    } catch (IllegalArgumentException ignored) {
+                        // Ignore malformed or untrusted SSDP LOCATION values.
+                    }
                 }
             }
         } catch (Throwable ignored) {}
@@ -532,13 +547,72 @@ public final class PortMapper {
 
     private static HttpResponse<String> sendSoap(String controlUrl, String soapAction, String body, int timeoutMs)
             throws Exception {
-        HttpRequest req = HttpRequest.newBuilder(URI.create(controlUrl))
+        URI controlUri = URI.create(controlUrl);
+        if (!isSafeUpnpUri(controlUri)) {
+            throw new SecurityException("Refusing UPnP SOAP request to a non-local endpoint");
+        }
+        HttpRequest req = HttpRequest.newBuilder(controlUri)
                 .timeout(Duration.ofMillis(Math.max(800, timeoutMs)))
                 .header("Content-Type", "text/xml; charset=\"utf-8\"")
                 .header("SOAPAction", "\"" + soapAction + "\"")
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
                 .build();
         return HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Only trust UPnP endpoints that resolve exclusively to private/link-local LAN addresses.
+     * SSDP is unauthenticated on the local network, so accepting arbitrary LOCATION/control
+     * URLs would let a rogue device make this client issue HTTP requests to public services.
+     */
+    static boolean isSafeUpnpUri(URI uri) {
+        return isSafeUpnpUri(uri, null);
+    }
+
+    private static boolean isSafeUpnpUri(URI uri, InetAddress expectedAddress) {
+        if (uri == null || !"http".equalsIgnoreCase(uri.getScheme())
+                || uri.getHost() == null || uri.getHost().isBlank()
+                || uri.getUserInfo() != null || uri.getFragment() != null) {
+            return false;
+        }
+        try {
+            InetAddress[] addresses = InetAddress.getAllByName(uri.getHost());
+            if (addresses.length == 0) {
+                return false;
+            }
+            boolean expectedMatched = expectedAddress == null;
+            for (InetAddress address : addresses) {
+                if (expectedAddress != null && expectedAddress.equals(address)) {
+                    expectedMatched = true;
+                }
+                boolean local = address.isSiteLocalAddress() || address.isLinkLocalAddress();
+                if (address instanceof Inet6Address v6) {
+                    byte[] bytes = v6.getAddress();
+                    local |= bytes.length == 16 && (bytes[0] & 0xfe) == 0xfc; // IPv6 ULA fc00::/7
+                }
+                if (!local || address.isLoopbackAddress() || address.isMulticastAddress() || address.isAnyLocalAddress()) {
+                    return false;
+                }
+            }
+            return expectedMatched;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean sameResolvedHost(String firstHost, String secondHost) {
+        if (firstHost == null || secondHost == null) {
+            return false;
+        }
+        try {
+            List<InetAddress> first = Arrays.asList(InetAddress.getAllByName(firstHost));
+            for (InetAddress address : InetAddress.getAllByName(secondHost)) {
+                if (first.contains(address)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     private static String escapeXml(String s) {

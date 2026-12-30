@@ -6,7 +6,6 @@ import com.google.gson.reflect.TypeToken;
 import java.lang.reflect.Type;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -25,7 +24,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -49,10 +47,6 @@ public final class UuidFixer {
             "https://api.minecraftservices.com/minecraft/profile/lookup/name/"
     };
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(3);
-    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
-            .connectTimeout(HTTP_TIMEOUT)
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
     private static final long POSITIVE_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final long NEGATIVE_TTL_MS = 15L * 60L * 1000L;
     private static final long ERROR_BACKOFF_MS = 30_000L;
@@ -66,17 +60,20 @@ public final class UuidFixer {
         t.setDaemon(true);
         return t;
     });
-    private static final ScheduledExecutorService WRITER = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "relaylink-uuid-cache-writer");
-        t.setDaemon(true);
-        return t;
-    });
 
     private static final ConcurrentHashMap<String, CacheEntry> CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, CompletableFuture<UUID>> IN_FLIGHT = new ConcurrentHashMap<>();
     private static final Object DISK_LOCK = new Object();
     private static final AtomicBoolean SAVE_SCHEDULED = new AtomicBoolean(false);
     private static final AtomicLong CACHE_GENERATION = new AtomicLong(0L);
+
+    static {
+        RelayLinkIo.registerFlushHook(() -> {
+            if (SAVE_SCHEDULED.getAndSet(false)) {
+                saveDiskCache();
+            }
+        });
+    }
 
     private static volatile boolean cacheLoaded;
     private static volatile long overridesLastModified = -1L;
@@ -152,6 +149,38 @@ public final class UuidFixer {
             CACHE.remove(key, entry);
         }
         return null;
+    }
+
+    /** Cached Mojang account status (no network I/O). */
+    public enum AccountType { UNKNOWN, PREMIUM, CRACKED }
+
+    /**
+     * Returns the cached account status without blocking. Only marks {@link AccountType#CRACKED}
+     * for invalid usernames or confirmed Mojang 204/404 responses (not temporary network errors).
+     */
+    public static AccountType getCachedAccountType(String username) {
+        if (!isValidUsername(username)) {
+            return AccountType.CRACKED;
+        }
+        ensureCacheLoaded();
+        String key = username.toLowerCase(Locale.ROOT);
+        UUID override = getOverride(key);
+        if (override != null) {
+            return override.version() == 3 ? AccountType.CRACKED : AccountType.PREMIUM;
+        }
+        long now = System.currentTimeMillis();
+        CacheEntry entry = CACHE.get(key);
+        if (entry == null) {
+            return AccountType.UNKNOWN;
+        }
+        if (!entry.isValid(now)) {
+            CACHE.remove(key, entry);
+            return AccountType.UNKNOWN;
+        }
+        if (entry.uuid != null && entry.uuid.version() != 3) {
+            return AccountType.PREMIUM;
+        }
+        return entry.persistent ? AccountType.CRACKED : AccountType.UNKNOWN;
     }
 
     public static CompletableFuture<UUID> resolveAsync(String username) {
@@ -236,7 +265,7 @@ public final class UuidFixer {
                         .header("Accept", "application/json")
                         .GET()
                         .build();
-                HttpResponse<String> response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                HttpResponse<String> response = RelayLinkIo.mojangHttpClient().send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
                 int status = response.statusCode();
                 String body = response.body();
                 if (status == 200 && body != null && !body.isEmpty()) {
@@ -289,7 +318,7 @@ public final class UuidFixer {
         }
         CACHE.put(key, entry);
         if (entry.persistent && SAVE_SCHEDULED.compareAndSet(false, true)) {
-            WRITER.schedule(() -> {
+            RelayLinkIo.ioWriter().schedule(() -> {
                 SAVE_SCHEDULED.set(false);
                 saveDiskCache();
             }, SAVE_DEBOUNCE_SECONDS, TimeUnit.SECONDS);

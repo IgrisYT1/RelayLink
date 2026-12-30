@@ -96,7 +96,8 @@ dependencies {
     include project(':protocol')
 
     testImplementation 'org.junit.jupiter:junit-jupiter-api:5.12.2'
-    testRuntimeOnly 'org.junit.jupiter:junit-platform-launcher:1.12.2'
+    testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:5.12.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.12.2'
 }
 
 // Strip e4mc's ServerLoginPacketListenerImplMixin so RelayLink runs cleanly alongside Krypton.
@@ -106,8 +107,42 @@ if (hasE4mc) {
         archiveFileName = "e4mc-${e4mcVersion}-relaylink.jar"
         destinationDirectory = layout.buildDirectory.dir('bundled')
         preserveFileTimestamps = false
-        filesMatching('e4mc.mixins.json') {
-            filter { line -> line.contains('"ServerLoginPacketListenerImplMixin"') ? null : line }
+        doLast {
+            def targetJar = archiveFile.get().asFile
+            def tempJar = new File(targetJar.parentFile, targetJar.name + '.tmp')
+            def zipIn = new java.util.zip.ZipFile(targetJar)
+            def zipOut = new java.util.zip.ZipOutputStream(new FileOutputStream(tempJar))
+            try {
+                def entries = zipIn.entries()
+                while (entries.hasMoreElements()) {
+                    def entry = entries.nextElement()
+                    zipOut.putNextEntry(new java.util.zip.ZipEntry(entry.name))
+                    if (entry.name == 'e4mc.mixins.json') {
+                        def stripped = [
+                                'ServerLoginPacketListenerImplMixin',
+                                'ClientHandshakePacketListenerImplMixin',
+                                'ServerboundKeyPacketMixin'
+                        ] as Set
+                        def json = new groovy.json.JsonSlurper().parse(zipIn.getInputStream(entry))
+                        ['mixins', 'client', 'server'].each { key ->
+                            if (json[key] instanceof List) {
+                                json[key] = json[key].findAll { !stripped.contains(it) }
+                            }
+                        }
+                        zipOut.write(groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(json)).getBytes('UTF-8'))
+                    } else {
+                        zipIn.getInputStream(entry).transferTo(zipOut)
+                    }
+                    zipOut.closeEntry()
+                }
+            } finally {
+                zipOut.close()
+                zipIn.close()
+            }
+            java.nio.file.Files.move(
+                    tempJar.toPath(),
+                    targetJar.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         }
     }
     if (isObfuscated) {
@@ -149,9 +184,10 @@ if (hasE4mc) {
                     zipOut.close()
                     zipIn.close()
                 }
-                if (!targetJar.delete() || !tempJar.renameTo(targetJar)) {
-                    throw new GradleException("Failed to update nested jars metadata in ${targetJar}")
-                }
+                java.nio.file.Files.move(
+                        tempJar.toPath(),
+                        targetJar.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             }
         }
     }

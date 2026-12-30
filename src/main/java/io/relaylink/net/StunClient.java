@@ -96,25 +96,32 @@ public final class StunClient {
     public static DirectCandidate queryServer(StunServer server, int timeoutMs) {
         if (server == null) return null;
         try (DatagramSocket socket = new DatagramSocket()) {
-            socket.setSoTimeout(timeoutMs);
             byte[] txId = new byte[12];
             RANDOM.nextBytes(txId);
             byte[] request = buildBindingRequest(txId);
             InetAddress remote = InetAddress.getByName(server.host());
             socket.send(new DatagramPacket(request, request.length, new InetSocketAddress(remote, server.port())));
+            long deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L;
             byte[] buf = new byte[512];
-            DatagramPacket response = new DatagramPacket(buf, buf.length);
-            socket.receive(response);
-            InetSocketAddress mapped = parseBindingResponse(buf, response.getLength(), txId);
-            if (mapped != null) {
-                return DirectCandidate.address(DirectCandidate.CandidateType.IPV4_STUN, mapped.getAddress(), mapped.getPort(), null);
+            while (true) {
+                long remainMs = (deadlineNs - System.nanoTime()) / 1_000_000L;
+                if (remainMs <= 0L) {
+                    return null;
+                }
+                socket.setSoTimeout((int) Math.max(1L, remainMs));
+                DatagramPacket response = new DatagramPacket(buf, buf.length);
+                socket.receive(response);
+                InetSocketAddress mapped = parseBindingResponse(buf, response.getLength(), txId);
+                if (mapped != null) {
+                    return DirectCandidate.address(DirectCandidate.CandidateType.IPV4_STUN, mapped.getAddress(), mapped.getPort(), null);
+                }
+                // Ignore stray or spoofed packets with non-matching transaction IDs.
             }
         } catch (SocketTimeoutException ignored) {
             return null;
         } catch (Throwable ignored) {
             return null;
         }
-        return null;
     }
 
     static byte[] buildBindingRequest(byte[] txId) {

@@ -3,6 +3,7 @@ package io.relaylink.ui;
 import io.relaylink.Guest;
 import io.relaylink.HostSession;
 import io.relaylink.RelayLinkMod;
+import io.relaylink.compat.PlatformCompat;
 import io.relaylink.config.RelayLinkData;
 import io.relaylink.protocol.BrandConfig;
 import io.relaylink.protocol.FriendEntry;
@@ -10,7 +11,10 @@ import io.relaylink.protocol.HostPermissions;
 import io.relaylink.protocol.InviteCode;
 import io.relaylink.protocol.InviteRecord;
 import io.relaylink.protocol.Permission;
+import io.relaylink.util.SkinFixer;
+import io.relaylink.util.UuidFixer;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -19,6 +23,7 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.MultiLineTextWidget;
 import net.minecraft.client.gui.components.StringWidget;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
 import net.minecraft.network.chat.CommonComponents;
@@ -35,11 +40,20 @@ import org.jspecify.annotations.Nullable;
 public final class RelayLinkScreen extends BaseRelayScreen {
     public enum Tab { HOST, INVITES, JOIN, FRIENDS, PERMS }
 
-    private static final int COLOR_BG_DIM = 0x99050B16;
-    private static final int COLOR_PANEL = 0xE60F172A;
+    private static final int COLOR_BG_DIM = 0xA6050B16;
+    private static final int COLOR_PANEL = 0xEE0F172A;
+    private static final int COLOR_HEADER_BG = 0xFF131E33;
+    private static final int COLOR_FOOTER_BG = 0xFF0B1220;
+    private static final int COLOR_CARD_BG = 0xFF111C31;
+    private static final int COLOR_CARD_BORDER = 0xFF26354D;
+    private static final int COLOR_DIVIDER = 0xFF1E293B;
     private static final int COLOR_PANEL_BORDER = 0xFF334155;
     private static final int COLOR_ACCENT = 0xFF38BDF8;
-    private static final int COLOR_BADGE_BG = 0xFF1E293B;
+    private static final int COLOR_BADGE_BG = 0xFF1A263B;
+    private static final int COLOR_ONLINE = 0xFF34D399;
+    private static final int COLOR_WARN = 0xFFFBBF24;
+    private static final int COLOR_OFFLINE = 0xFFF87171;
+    private static final int COLOR_MUTED = 0xFF94A3B8;
 
     private static final int ROW = 22;
     private static final int PANEL_MAX_WIDTH = 440;
@@ -70,7 +84,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
     private boolean hostFailed;
     private int usePresetIndex;
     private int ttlPresetIndex;
-    private Permission.Role inviteRole = Permission.Role.MEMBER;
+    private Permission.Role inviteRole = RelayLinkData.permissions().defaultInviteRole();
     private @Nullable CompletableFuture<List<LevelSummary>> worlds;
     private long lastStateHash;
 
@@ -79,9 +93,11 @@ public final class RelayLinkScreen extends BaseRelayScreen {
     private int panelWidth;
     private int panelHeight;
     private int y;
+    private int hostCardTop;
+    private int hostCardBottom;
 
     public RelayLinkScreen(@Nullable Screen parent) {
-        super(Component.literal(BrandConfig.BRAND_NAME));
+        super(Component.translatable("relaylink.title"));
         this.parent = parent;
     }
 
@@ -96,6 +112,8 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         panelHeight = Math.min(286, height - 12);
         panelLeft = (width - panelWidth) / 2;
         panelTop = Math.max(6, (height - panelHeight) / 2);
+        hostCardTop = 0;
+        hostCardBottom = 0;
 
         lastStateHash = computeStateHash();
 
@@ -103,16 +121,16 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         int gap = 4;
         int tabWidth = (panelWidth - 20 - gap * (count - 1)) / count;
         int tx = panelLeft + 10;
-        int tabY = panelTop + 30;
+        int tabY = panelTop + 31;
         HostSession session = HostSession.current();
         for (Tab t : Tab.values()) {
-            String label = tabLabel(t);
-            if (t == Tab.JOIN && session != null && !session.gate.pending().isEmpty()) {
-                label += " (" + session.gate.pending().size() + ")";
-            }
-            Component text = t == tab
-                    ? Component.literal(label).withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
-                    : Component.literal(label).withStyle(ChatFormatting.GRAY);
+            Component base = tabLabel(t);
+            Component text = t == Tab.JOIN && session != null && !session.gate.pending().isEmpty()
+                    ? base.copy().append(" (" + session.gate.pending().size() + ")")
+                    : base;
+            text = t == tab
+                    ? text.copy().withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
+                    : text.copy().withStyle(ChatFormatting.GRAY);
             addRenderableWidget(Button.builder(text, b -> switchTab(t))
                     .bounds(tx, tabY, tabWidth, 18).build());
             tx += tabWidth + gap;
@@ -128,19 +146,13 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         }
 
         addRenderableWidget(Button.builder(CommonComponents.GUI_BACK, b -> onClose())
-                .bounds(width / 2 - 70, panelTop + panelHeight - 24, 140, 18).build());
+                .bounds(width / 2 - 64, panelTop + panelHeight - 23, 128, 17).build());
     }
 
     @Override
     protected void drawPanel(Canvas canvas) {
-        canvas.fill(0, 0, width, height, COLOR_BG_DIM);
-        canvas.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + panelHeight, COLOR_PANEL);
-        canvas.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + 2, COLOR_ACCENT);
-        canvas.outline(panelLeft, panelTop, panelWidth, panelHeight, COLOR_PANEL_BORDER);
-
-        canvas.text(font, Component.literal(BrandConfig.BRAND_NAME).withStyle(ChatFormatting.BOLD, ChatFormatting.AQUA),
-                panelLeft + 12, panelTop + 11, 0xFFFFFFFF);
         HostSession session = HostSession.current();
+        int accent = COLOR_ACCENT;
         String badge;
         int badgeColor;
         if (session != null) {
@@ -152,24 +164,78 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                 case OFFLINE -> "OFFLINE (LAN OK)";
             };
             badgeColor = switch (st) {
-                case CLOUD_ONLINE -> 0xFF34D399;
-                case DIRECT_ONLY -> 0xFF38BDF8;
-                case CONNECTING -> 0xFFFBBF24;
-                case OFFLINE -> 0xFFF87171;
+                case CLOUD_ONLINE -> COLOR_ONLINE;
+                case DIRECT_ONLY -> COLOR_ACCENT;
+                case CONNECTING -> COLOR_WARN;
+                case OFFLINE -> COLOR_OFFLINE;
             };
+            accent = badgeColor;
         } else {
             badge = "CAP " + RelayLinkData.permissions().maxPlayers() + " | CLOUD";
-            badgeColor = 0xFF94A3B8;
+            badgeColor = COLOR_MUTED;
         }
-        int bw = font.width(badge) + 10;
+
+        // Main backdrop, tinted header/footer bands, and crisp border
+        canvas.fill(0, 0, width, height, COLOR_BG_DIM);
+        canvas.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + panelHeight, COLOR_PANEL);
+        canvas.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + 28, COLOR_HEADER_BG);
+        canvas.fill(panelLeft, panelTop + panelHeight - 28, panelLeft + panelWidth, panelTop + panelHeight, COLOR_FOOTER_BG);
+        canvas.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + 2, accent);
+        canvas.fill(panelLeft + 1, panelTop + 28, panelLeft + panelWidth - 1, panelTop + 29, COLOR_DIVIDER);
+        canvas.fill(panelLeft + 1, panelTop + 52, panelLeft + panelWidth - 1, panelTop + 53, COLOR_DIVIDER);
+        canvas.fill(panelLeft + 1, panelTop + panelHeight - 28, panelLeft + panelWidth - 1, panelTop + panelHeight - 27, COLOR_DIVIDER);
+        canvas.outline(panelLeft, panelTop, panelWidth, panelHeight, COLOR_PANEL_BORDER);
+
+        // Active tab accent underline
+        int tabCount = Tab.values().length;
+        int tabGap = 4;
+        int tabWidth = (panelWidth - 20 - tabGap * (tabCount - 1)) / tabCount;
+        int activeX = panelLeft + 10 + tab.ordinal() * (tabWidth + tabGap);
+        canvas.fill(activeX, panelTop + 50, activeX + tabWidth, panelTop + 52, COLOR_ACCENT);
+
+        // Crisp geometric RelayLink emblem next to title (cross-version safe)
+        int iconX = panelLeft + 11;
+        int iconY = panelTop + 10;
+        canvas.fill(iconX, iconY, iconX + 10, iconY + 10, 0xFF0E2A3F);
+        canvas.outline(iconX, iconY, 10, 10, accent);
+        canvas.fill(iconX + 3, iconY + 3, iconX + 7, iconY + 7, accent);
+
+        canvas.text(font, Component.translatable("relaylink.title").withStyle(ChatFormatting.BOLD, ChatFormatting.AQUA),
+                panelLeft + 25, panelTop + 11, 0xFFFFFFFF);
+
+        // Live status pill with colored dot
+        int bw = font.width(badge) + 18;
         int bx = panelLeft + panelWidth - bw - 10;
-        if (panelLeft + 68 + font.width("v" + BrandConfig.MOD_VERSION + " • " + BrandConfig.OWNER_NAME) + 8 < bx) {
-            canvas.text(font, Component.literal("v" + BrandConfig.MOD_VERSION + " • " + BrandConfig.OWNER_NAME)
-                            .withStyle(ChatFormatting.DARK_GRAY),
-                    panelLeft + 68, panelTop + 11, 0xFFFFFFFF);
+        int titleRight = panelLeft + 25 + font.width(Component.translatable("relaylink.title").withStyle(ChatFormatting.BOLD)) + 8;
+        String meta = "v" + BrandConfig.MOD_VERSION + " • " + BrandConfig.OWNER_NAME;
+        if (titleRight + font.width(meta) + 8 < bx) {
+            canvas.text(font, Component.literal(meta).withStyle(ChatFormatting.DARK_GRAY),
+                    titleRight, panelTop + 11, 0xFFFFFFFF);
         }
-        canvas.fill(bx, panelTop + 8, bx + bw, panelTop + 22, COLOR_BADGE_BG);
-        canvas.text(font, badge, bx + 5, panelTop + 11, badgeColor);
+        canvas.fill(bx, panelTop + 7, bx + bw, panelTop + 21, COLOR_BADGE_BG);
+        canvas.outline(bx, panelTop + 7, bw, 14, COLOR_CARD_BORDER);
+        canvas.fill(bx + 5, panelTop + 12, bx + 9, panelTop + 16, badgeColor);
+        canvas.text(font, badge, bx + 13, panelTop + 10, badgeColor);
+
+        // Optional summary card drawn behind active Host tab stats
+        if (tab == Tab.HOST && hostCardBottom > hostCardTop) {
+            int cl = panelLeft + 14;
+            int cr = panelLeft + panelWidth - 14;
+            canvas.fill(cl, hostCardTop, cr, hostCardBottom, COLOR_CARD_BG);
+            canvas.outline(cl, hostCardTop, cr - cl, hostCardBottom - hostCardTop, COLOR_CARD_BORDER);
+        }
+
+        // Global footer toast confirming Copy actions across Host, Invites, and Friends tabs
+        if (copiedTicks > 0) {
+            String msg = "Copied!";
+            int tw = font.width(msg) + 16;
+            int tx = panelLeft + 10;
+            int ty = panelTop + panelHeight - 22;
+            canvas.fill(tx, ty, tx + tw, ty + 14, 0xFF0F2D24);
+            canvas.outline(tx, ty, tw, 14, COLOR_ONLINE);
+            canvas.fill(tx + 5, ty + 5, tx + 9, ty + 9, COLOR_ONLINE);
+            canvas.text(font, msg, tx + 12, ty + 3, COLOR_ONLINE);
+        }
     }
 
     // ---- TAB 1: HOST ----
@@ -179,37 +245,55 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         HostPermissions perms = RelayLinkData.permissions();
 
         if (session != null) {
-            wrappedText(Component.translatable("relaylink.host.hosting", session.worldName()).withStyle(ChatFormatting.GREEN));
+            hostCardTop = y;
+            y += 6;
+            wrappedText(Component.translatable("relaylink.host.hosting", session.worldName()).withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD));
             String cloudInfo = session.cloudDomain() != null
-                    ? "Cloud OK"
+                    ? "Cloud+P2P"
                     : session.linkStatus() == HostSession.LinkStatus.CONNECTING
                     ? "Cloud..."
                     : "LAN/Direct";
-            String perf = String.format(java.util.Locale.ROOT, "%.1f TPS (%.1fms)",
+            String perf = String.format(Locale.ROOT, "%.1f TPS (%.1fms)",
                     session.serverTps(), session.serverMspt());
             wrappedText(Component.literal(session.onlinePlayerCount() + "/" + session.maxPlayers()
-                    + " | " + perf + " | " + cloudInfo + " | " + session.directRouteSummary()).withStyle(ChatFormatting.GRAY));
-
+                    + "  •  " + perf + "  •  " + cloudInfo).withStyle(ChatFormatting.GRAY));
+            String routeInfo = session.directRouteSummary();
+            if (!routeInfo.isBlank()) {
+                wrappedText(Component.literal(font.plainSubstrByWidth(routeInfo, panelWidth - 44)).withStyle(ChatFormatting.DARK_AQUA));
+            }
             String code = session.primaryInviteEncoded();
-            wrappedText(Component.literal(font.plainSubstrByWidth(code, panelWidth - 40)).withStyle(ChatFormatting.AQUA));
+            wrappedText(Component.literal(font.plainSubstrByWidth(code, panelWidth - 44)).withStyle(ChatFormatting.AQUA));
+            hostCardBottom = y - 1;
+            y += 6;
 
-            int bw = Math.min(110, (panelWidth - 40) / 3);
+            int bw = Math.min(118, (panelWidth - 40) / 3);
             int sx = width / 2 - (bw * 3 + 8) / 2;
             addRenderableWidget(Button.builder(
-                            Component.translatable(copiedTicks > 0 ? "relaylink.copied" : "Copy Invite"),
-                            b -> copy(session.buildInviteCode(session.gate.primaryInvite())
-                                    .formatShareMessage(session.worldName(), session.hostName(),
-                                            perms.defaultInviteRole().displayName())))
-                    .bounds(sx, y, bw, 20).build());
+                            copiedTicks > 0 ? Component.translatable("relaylink.copied").withStyle(ChatFormatting.GREEN)
+                                    : Component.literal("Copy Invite").withStyle(ChatFormatting.AQUA),
+                            b -> {
+                                InviteRecord primary = session.gate.primaryInvite();
+                                copy(session.buildInviteCode(primary)
+                                        .formatShareMessage(session.worldName(), session.hostName(),
+                                                primary.grantedRole.displayName()));
+                            })
+                    .bounds(sx, y, bw, 19)
+                    .tooltip(Tooltip.create(Component.literal("Copy your ready-to-share invite message with all direct & cloud routes.")))
+                    .build());
             addRenderableWidget(Button.builder(Component.literal("Manage Invites"), b -> switchTab(Tab.INVITES))
-                    .bounds(sx + bw + 4, y, bw, 20).build());
+                    .bounds(sx + bw + 4, y, bw, 19)
+                    .tooltip(Tooltip.create(Component.literal("Create single-use, multi-use, expiring, or friend-locked invites.")))
+                    .build());
             addRenderableWidget(Button.builder(Component.translatable("relaylink.host.stop").withStyle(ChatFormatting.RED), b -> {
+                hostFailed = false;
                 HostSession.stopHosting();
                 rebuildWidgets();
-            }).bounds(sx + (bw + 4) * 2, y, bw, 20).build());
-            y += ROW + 2;
+            }).bounds(sx + (bw + 4) * 2, y, bw, 19)
+                    .tooltip(Tooltip.create(Component.translatable("relaylink.host.stop_help")))
+                    .build());
+            y += ROW;
 
-            if (session.linkStatus() == HostSession.LinkStatus.OFFLINE) {
+            if (session.linkStatus() == HostSession.LinkStatus.OFFLINE && y + 48 < panelTop + panelHeight - 28) {
                 wrappedText(Component.literal("Cloud relay unreachable — Direct/LAN active. Retrying...").withStyle(ChatFormatting.YELLOW));
             }
             addRenderableWidget(Button.builder(
@@ -219,12 +303,14 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                                 RelayLinkData.savePermissionsAsync();
                                 rebuildWidgets();
                             })
-                    .bounds(width / 2 - 120, y, 240, 18).build());
+                    .bounds(width / 2 - 120, y, 240, 18)
+                    .tooltip(Tooltip.create(Component.literal("Switch between Cloud+Direct (recommended), Cloud Only, or Direct/LAN Only.")))
+                    .build());
             y += ROW;
 
             // Password toggle + masked input + Show/Hide + Set
             int pwRowLeft = panelLeft + 16;
-            int pwToggleW = 88;
+            int pwToggleW = 86;
             int pwEyeW = 42;
             int pwSetW = 40;
             int pwBoxW = Math.max(80, panelWidth - 32 - pwToggleW - pwEyeW - pwSetW - 12);
@@ -243,7 +329,9 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                                 }
                                 rebuildWidgets();
                             })
-                    .bounds(pwRowLeft, y, pwToggleW, 18).build());
+                    .bounds(pwRowLeft, y, pwToggleW, 18)
+                    .tooltip(Tooltip.create(Component.literal("Require a salted HMAC-SHA256 password from joining guests.")))
+                    .build());
 
             EditBox pwBox = new EditBox(font, pwRowLeft + pwToggleW + 4, y, pwBoxW, 18, Component.literal("Guest Password"));
             pwBox.setMaxLength(128);
@@ -260,7 +348,9 @@ public final class RelayLinkScreen extends BaseRelayScreen {
             addRenderableWidget(Button.builder(Component.literal(showPassword ? "Hide" : "Show"), b -> {
                 showPassword = !showPassword;
                 rebuildWidgets();
-            }).bounds(pwRowLeft + pwToggleW + 4 + pwBoxW + 4, y, pwEyeW, 18).build());
+            }).bounds(pwRowLeft + pwToggleW + 4 + pwBoxW + 4, y, pwEyeW, 18)
+                    .tooltip(Tooltip.create(Component.literal(showPassword ? "Mask password field" : "Show & edit password field")))
+                    .build());
 
             addRenderableWidget(Button.builder(
                             Component.literal("Set").withStyle(ChatFormatting.AQUA),
@@ -276,15 +366,22 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                                 }
                                 rebuildWidgets();
                             })
-                    .bounds(pwRowLeft + pwToggleW + 4 + pwBoxW + 4 + pwEyeW + 4, y, pwSetW, 18).build());
+                    .bounds(pwRowLeft + pwToggleW + 4 + pwBoxW + 4 + pwEyeW + 4, y, pwSetW, 18)
+                    .tooltip(Tooltip.create(Component.literal("Save password and enable protection immediately.")))
+                    .build());
             y += ROW;
 
-            if (showPasswordError) {
-                wrappedText(Component.literal("Enter a non-empty password before turning protection ON.")
-                        .withStyle(ChatFormatting.RED));
-            } else {
-                wrappedText(Component.literal("⚠ Account checks are disabled while hosting. Only approve trusted players.")
-                        .withStyle(ChatFormatting.DARK_GRAY));
+            if (y + 12 < panelTop + panelHeight - 28) {
+                if (showPasswordError) {
+                    wrappedText(Component.literal("Enter a non-empty password before turning protection ON.")
+                            .withStyle(ChatFormatting.RED));
+                } else if (RelayLinkData.isOnlineMode()) {
+                    wrappedText(Component.literal("✓ Online Mode ON — Mojang account checks enabled.")
+                            .withStyle(ChatFormatting.DARK_GREEN));
+                } else {
+                    wrappedText(Component.literal("⚠ Account checks are disabled while hosting. Only approve trusted players.")
+                            .withStyle(ChatFormatting.DARK_GRAY));
+                }
             }
             return;
         }
@@ -322,7 +419,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         List<LevelSummary> list = worlds.join();
         wrappedText(Component.translatable(list.isEmpty() ? "relaylink.host.no_worlds" : "relaylink.host.pick"));
         wideButton(Component.translatable("relaylink.host.create"), b -> {
-            CreateWorldScreen.openFresh(minecraft, () -> io.relaylink.compat.PlatformCompat.setScreen(minecraft, this));
+            CreateWorldScreen.openFresh(minecraft, () -> PlatformCompat.setScreen(minecraft, this));
             RelayLinkMod.hostNextWorld();
         });
         int perPage = rowsLeft();
@@ -331,7 +428,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
             String name = font.plainSubstrByWidth(world.getLevelName(), panelWidth - 130);
             row(Component.literal(name), null, null, Component.translatable("relaylink.host.start"), () -> {
                 RelayLinkMod.hostNextWorld();
-                minecraft.createWorldOpenFlows().openWorld(world.getLevelId(), () -> io.relaylink.compat.PlatformCompat.setScreen(minecraft, this));
+                minecraft.createWorldOpenFlows().openWorld(world.getLevelId(), () -> PlatformCompat.setScreen(minecraft, this));
             });
         }
     }
@@ -357,17 +454,24 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         addRenderableWidget(Button.builder(Component.literal(usesLabel), b -> {
             usePresetIndex = (usePresetIndex + 1) % USE_PRESETS.length;
             rebuildWidgets();
-        }).bounds(bx, y, w1, 18).build());
+        }).bounds(bx, y, w1, 18)
+                .tooltip(Tooltip.create(Component.literal("How many players can use this invite (∞ = unlimited).")))
+                .build());
 
         addRenderableWidget(Button.builder(Component.literal("TTL: " + TTL_LABELS[ttlPresetIndex]), b -> {
             ttlPresetIndex = (ttlPresetIndex + 1) % TTL_PRESETS_MS.length;
             rebuildWidgets();
-        }).bounds(bx + w1 + 4, y, w2, 18).build());
+        }).bounds(bx + w1 + 4, y, w2, 18)
+                .tooltip(Tooltip.create(Component.literal("How long this invite stays valid before expiring.")))
+                .build());
 
         addRenderableWidget(Button.builder(Component.literal("Role: " + inviteRole.displayName()), b -> {
             inviteRole = inviteRole.nextAssignable();
+            session.applyDefaultInviteRole(inviteRole);
             rebuildWidgets();
-        }).bounds(bx + w1 + w2 + 8, y, w3, 18).build());
+        }).bounds(bx + w1 + w2 + 8, y, w3, 18)
+                .tooltip(Tooltip.create(Component.literal("Default role granted to players joining with this invite.")))
+                .build());
 
         addRenderableWidget(Button.builder(Component.literal("+ Create & Copy").withStyle(ChatFormatting.GREEN), b -> {
             String label = uses == 1 ? "Single" : (uses == 0 ? "Open" : uses + "-use");
@@ -375,21 +479,32 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                     label, session.hostName(), uses, TTL_PRESETS_MS[ttlPresetIndex], inviteRole, "");
             copy(session.buildInviteCode(rec).formatShareMessage(session.worldName(), session.hostName(), inviteRole.displayName()));
             rebuildWidgets();
-        }).bounds(bx + w1 + w2 + w3 + 12, y, w4, 18).build());
+        }).bounds(bx + w1 + w2 + w3 + 12, y, w4, 18)
+                .tooltip(Tooltip.create(Component.literal("Create a new RL- invite and copy the share message.")))
+                .build());
         y += ROW + 2;
 
         List<InviteRecord> active = session.invites.active();
         long now = System.currentTimeMillis();
-        addRenderableWidget(new StringWidget(panelLeft + 16, y + 3, 160, 12,
-                Component.literal("Active Invites (" + active.size() + ")").withStyle(ChatFormatting.AQUA), font));
+        int revokeW = 78;
+        int rotateW = 86;
+        int rightX = panelLeft + panelWidth - 16;
+        int labelMaxW = Math.max(40, rightX - revokeW - 4 - rotateW - 8 - (panelLeft + 16));
+        addRenderableWidget(new StringWidget(panelLeft + 16, y + 3, labelMaxW, 12,
+                Component.literal(font.plainSubstrByWidth("Active Invites (" + active.size() + ")", labelMaxW))
+                        .withStyle(ChatFormatting.AQUA), font));
         addRenderableWidget(Button.builder(Component.literal("Rotate Primary"), b -> {
             session.gate.renew();
             rebuildWidgets();
-        }).bounds(panelLeft + panelWidth - 196, y, 92, 16).build());
+        }).bounds(rightX - revokeW - 4 - rotateW, y, rotateW, 16)
+                .tooltip(Tooltip.create(Component.literal("Replace the main invite code (old code stops working).")))
+                .build());
         addRenderableWidget(Button.builder(Component.literal("Revoke All").withStyle(ChatFormatting.RED), b -> {
-            session.invites.revokeAll();
+            session.gate.revokeAllInvites();
             rebuildWidgets();
-        }).bounds(panelLeft + panelWidth - 100, y, 84, 16).build());
+        }).bounds(rightX - revokeW, y, revokeW, 16)
+                .tooltip(Tooltip.create(Component.literal("Immediately revoke every custom invite code.")))
+                .build());
         y += 20;
 
         int perPage = rowsLeft();
@@ -401,7 +516,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
             row(Component.literal(font.plainSubstrByWidth(info, Math.max(60, panelWidth - 165))),
                     Component.literal("Copy"), () -> copy(session.buildInviteCode(rec).encode()),
                     Component.translatable("relaylink.revoke"), () -> {
-                        session.invites.revoke(rec.id);
+                        session.gate.revokeInvite(rec.id);
                         rebuildWidgets();
                     });
         }
@@ -427,6 +542,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                 }).bounds(rx, y, 56, 18).build());
                 addRenderableWidget(Button.builder(Component.translatable("relaylink.trust").withStyle(ChatFormatting.AQUA), b -> {
                     RelayLinkData.upsertFriend(name, FriendEntry.Status.TRUSTED);
+                    HostSession.syncRoleForFriendStatus(name, FriendEntry.Status.TRUSTED, session);
                     RelayLinkMod.answer(name, true);
                     rebuildWidgets();
                 }).bounds(rx + 60, y, 56, 18).build());
@@ -434,7 +550,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                     RelayLinkMod.answer(name, false);
                     rebuildWidgets();
                 }).bounds(rx + 120, y, 56, 18).build());
-                addRenderableWidget(Button.builder(Component.literal("Ban").withStyle(ChatFormatting.DARK_RED), b -> {
+                addRenderableWidget(Button.builder(Component.translatable("relaylink.ban").withStyle(ChatFormatting.DARK_RED), b -> {
                     session.ban(name, "Banned by host");
                     rebuildWidgets();
                 }).bounds(rx + 180, y, 50, 18).build());
@@ -460,7 +576,8 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         box.setResponder(v -> typedId = v);
         addRenderableWidget(box);
         addRenderableWidget(Button.builder(Component.translatable("relaylink.join.paste"), b -> {
-            String clip = minecraft.keyboardHandler.getClipboard();
+            String rawClip = minecraft.keyboardHandler.getClipboard();
+            String clip = rawClip == null ? "" : rawClip.trim();
             typedId = InviteCode.decode(clip).map(InviteCode::encode).orElse(clip);
             showIdError = false;
             rebuildWidgets();
@@ -557,7 +674,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         int perPage = rowsLeft();
         int from = firstOnPage(friends.size(), perPage);
         for (FriendEntry f : friends.subList(from, Math.min(friends.size(), from + perPage))) {
-            boolean here = session != null && online.contains(f.name);
+            boolean here = session != null && containsIgnoreCase(online, f.name);
             String star = f.favorite ? "★ " : "";
             ChatFormatting nameColor = f.isBlocked() ? ChatFormatting.DARK_RED
                     : f.isTrusted() ? ChatFormatting.AQUA
@@ -565,19 +682,55 @@ public final class RelayLinkScreen extends BaseRelayScreen {
             String tag;
             if (here) {
                 int ping = session.playerLatency(f.name);
-                tag = ping >= 0 ? " [" + ping + "ms]" : " [ON]";
+                boolean op = session.isPlayerOp(f.name);
+                String prefix = op ? "OP " : "";
+                tag = ping >= 0 ? " [" + prefix + ping + "ms]" : (op ? " [OP]" : " [ON]");
             } else {
                 tag = " [" + f.status.displayName() + "]";
             }
-            int rx = panelLeft + panelWidth - 232;
+            UuidFixer.AccountType accountType = (here && RelayLinkData.isOnlineMode())
+                    ? UuidFixer.AccountType.PREMIUM
+                    : UuidFixer.getCachedAccountType(f.name);
+            if (accountType == UuidFixer.AccountType.UNKNOWN) {
+                UuidFixer.resolveAsync(f.name);
+            }
+            String accountBadge = switch (accountType) {
+                case PREMIUM -> " [Premium]";
+                case CRACKED -> " [Cracked]";
+                case UNKNOWN -> " [...]";
+            };
+            ChatFormatting accountColor = switch (accountType) {
+                case PREMIUM -> ChatFormatting.GREEN;
+                case CRACKED -> ChatFormatting.YELLOW;
+                case UNKNOWN -> ChatFormatting.DARK_GRAY;
+            };
+            int rx = panelLeft + panelWidth - 242;
             int maxNameW = Math.max(40, rx - (panelLeft + 20));
-            addRenderableWidget(new StringWidget(panelLeft + 16, y + 5, maxNameW, 12,
-                    Component.literal(font.plainSubstrByWidth(star + f.name + tag, maxNameW)).withStyle(nameColor), font));
+            int tagW = font.width(tag);
+            int badgeW = font.width(accountBadge);
+            if (maxNameW < badgeW + tagW + 36) {
+                accountBadge = switch (accountType) {
+                    case PREMIUM -> " [P]";
+                    case CRACKED -> " [C]";
+                    case UNKNOWN -> " [?]";
+                };
+                badgeW = font.width(accountBadge);
+            }
+            int availNameW = Math.max(18, maxNameW - font.width(star) - badgeW - tagW);
+            String shownName = font.plainSubstrByWidth(f.name, availNameW);
+            Component rowLabel = Component.empty()
+                    .append(Component.literal(star + shownName).withStyle(nameColor))
+                    .append(Component.literal(accountBadge).withStyle(accountColor))
+                    .append(Component.literal(tag).withStyle(nameColor));
+            addRenderableWidget(new StringWidget(panelLeft + 16, y + 5, maxNameW, 12, rowLabel, font));
 
-            addRenderableWidget(Button.builder(Component.literal(f.favorite ? "Un★" : "★"), b -> {
-                RelayLinkData.toggleFriendFavorite(f.name);
-                rebuildWidgets();
-            }).bounds(rx, y, 28, 18).build());
+            addRenderableWidget(Button.builder(
+                    Component.literal("★").withStyle(f.favorite ? ChatFormatting.GOLD : ChatFormatting.DARK_GRAY), b -> {
+                        RelayLinkData.toggleFriendFavorite(f.name);
+                        rebuildWidgets();
+                    }).bounds(rx, y, 22, 18)
+                    .tooltip(Tooltip.create(Component.literal(f.favorite ? "Remove from favorites" : "Add to favorites")))
+                    .build());
 
             addRenderableWidget(Button.builder(
                     Component.literal(f.isTrusted() ? "Block" : f.isBlocked() ? "Unblk" : "Trust"),
@@ -586,8 +739,13 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                                 : f.isBlocked() ? FriendEntry.Status.FRIEND
                                 : FriendEntry.Status.TRUSTED;
                         RelayLinkData.setFriendStatus(f.name, next);
+                        HostSession.syncRoleForFriendStatus(f.name, next, session);
                         rebuildWidgets();
-                    }).bounds(rx + 32, y, 48, 18).build());
+                    }).bounds(rx + 25, y, 42, 18)
+                    .tooltip(Tooltip.create(Component.literal(f.isTrusted() ? "Block player from joining"
+                            : f.isBlocked() ? "Unblock player"
+                            : "Mark as Trusted (auto-accept)")))
+                    .build());
 
             if (session != null && !here) {
                 addRenderableWidget(Button.builder(Component.literal("Invite"), b -> {
@@ -597,38 +755,75 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                             60 * 60_000L);
                     copy(session.buildInviteCode(rec).formatShareMessage(
                             session.worldName(), session.hostName(), rec.grantedRole.displayName()));
-                }).bounds(rx + 84, y, 52, 18).build());
-            } else {
+                }).bounds(rx + 70, y, 44, 18)
+                        .tooltip(Tooltip.create(Component.literal("Create & copy a 1h invite locked to " + f.name)))
+                        .build());
+            } else if (here) {
                 addRenderableWidget(Button.builder(
-                        Component.literal(here ? "Kick" : "Del"),
+                        Component.translatable("relaylink.kick"),
                         b -> {
-                            if (here) {
-                                session.kick(f.name, "Removed by host");
-                            } else {
-                                RelayLinkData.removeFriend(f.name);
-                            }
+                            session.kick(f.name, "You were kicked from this world by the host.");
                             rebuildWidgets();
-                        }).bounds(rx + 84, y, 52, 18).build());
+                        }).bounds(rx + 70, y, 44, 18)
+                        .tooltip(Tooltip.create(Component.literal("Kick " + f.name + " from this world")))
+                        .build());
             }
 
-            addRenderableWidget(Button.builder(Component.literal(here ? "Ban" : "Rem").withStyle(ChatFormatting.RED), b -> {
-                if (here) {
-                    session.ban(f.name, "Banned from friends list");
-                } else {
-                    RelayLinkData.removeFriend(f.name);
-                }
-                rebuildWidgets();
-            }).bounds(rx + 140, y, 46, 18).build());
-            addRenderableWidget(Button.builder(Component.literal("Role"), b -> {
-                Permission.Role next = RelayLinkData.permissions().roleOf(f.name).nextAssignable();
-                if (session != null) {
-                    session.setPlayerRole(f.name, next);
-                } else {
-                    RelayLinkData.permissions().setRole(f.name, next);
-                    RelayLinkData.savePermissionsAsync();
-                }
-                rebuildWidgets();
-            }).bounds(rx + 190, y, 36, 18).build());
+            addRenderableWidget(Button.builder(
+                    (here ? Component.translatable("relaylink.ban") : Component.translatable("relaylink.remove"))
+                            .withStyle(ChatFormatting.RED), b -> {
+                        if (here) {
+                            session.ban(f.name, "Banned from friends list");
+                        } else {
+                            RelayLinkData.removeFriend(f.name);
+                        }
+                        rebuildWidgets();
+                    }).bounds(rx + 117, y, 48, 18)
+                    .tooltip(Tooltip.create(Component.literal(here ? "Ban " + f.name + " from your world" : "Remove " + f.name + " from friends list")))
+                    .build());
+
+            Permission.Role currentRole = RelayLinkData.permissions().roleOf(f.name);
+            String shortRole = switch (currentRole) {
+                case OWNER -> "Owner";
+                case CO_HOST -> "Co-Host";
+                case MODERATOR -> "Mod";
+                case TRUSTED -> "Trusted";
+                case MEMBER -> "Member";
+                case GUEST -> "Guest";
+                case BANNED -> "Banned";
+            };
+            ChatFormatting roleColor = switch (currentRole) {
+                case OWNER, CO_HOST -> ChatFormatting.GOLD;
+                case MODERATOR -> ChatFormatting.LIGHT_PURPLE;
+                case TRUSTED -> ChatFormatting.AQUA;
+                case MEMBER -> ChatFormatting.GREEN;
+                case GUEST -> ChatFormatting.GRAY;
+                case BANNED -> ChatFormatting.DARK_RED;
+            };
+            boolean roleEditable = (session == null || !session.isOwner(f.name))
+                    && currentRole != Permission.Role.OWNER && currentRole != Permission.Role.BANNED && !f.isBlocked();
+            Button roleBtn = Button.builder(
+                    Component.literal(shortRole).withStyle(roleColor), b -> {
+                        Permission.Role next = RelayLinkData.permissions().roleOf(f.name).nextAssignable();
+                        if (next == currentRole) {
+                            return;
+                        }
+                        if (session != null) {
+                            session.setPlayerRole(f.name, next);
+                        } else {
+                            RelayLinkData.permissions().setRole(f.name, next);
+                            HostSession.syncFriendStatusForRole(f.name, next);
+                            RelayLinkData.savePermissionsAsync();
+                        }
+                        rebuildWidgets();
+                    }).bounds(rx + 168, y, 58, 18)
+                    .tooltip(Tooltip.create(Component.literal(
+                            "Role: " + currentRole.displayName()
+                                    + (roleEditable ? "\nClick to cycle (Co-Host = OP)\nOr use /relaylink op <name>"
+                                    : f.isBlocked() ? "\nUnblock first to change role" : ""))))
+                    .build();
+            roleBtn.active = roleEditable;
+            addRenderableWidget(roleBtn);
             y += ROW;
         }
     }
@@ -642,7 +837,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         // Compact 2-page switcher inside Settings so dedicated-host controls never overflow.
         int subW = (panelWidth - 36) / 2;
         addRenderableWidget(Button.builder(
-                        Component.literal("Access & Cap")
+                        Component.translatable("relaylink.settings.page.access")
                                 .withStyle(settingsPage == 0 ? ChatFormatting.AQUA : ChatFormatting.GRAY),
                         b -> {
                             settingsPage = 0;
@@ -650,7 +845,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                         })
                 .bounds(panelLeft + 16, y, subW, 16).build());
         addRenderableWidget(Button.builder(
-                        Component.literal("Server & Network")
+                        Component.translatable("relaylink.settings.page.network")
                                 .withStyle(settingsPage == 1 ? ChatFormatting.AQUA : ChatFormatting.GRAY),
                         b -> {
                             settingsPage = 1;
@@ -665,7 +860,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         }
 
         addRenderableWidget(new StringWidget(panelLeft + 16, y + 5, 160, 12,
-                Component.literal("Max Players: " + perms.maxPlayers() + " / " + BrandConfig.MAX_PLAYER_CAP)
+                Component.translatable("relaylink.settings.max_players", perms.maxPlayers(), BrandConfig.MAX_PLAYER_CAP)
                         .withStyle(ChatFormatting.AQUA), font));
         int px = panelLeft + panelWidth - 196;
         addRenderableWidget(Button.builder(Component.literal("-10"), b -> updateCap(session, perms.maxPlayers() - 10)).bounds(px, y, 36, 18).build());
@@ -675,59 +870,86 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         addRenderableWidget(Button.builder(Component.literal("100"), b -> updateCap(session, BrandConfig.MAX_PLAYER_CAP)).bounds(px + 144, y, 36, 18).build());
         y += ROW;
 
-        addRenderableWidget(new StringWidget(panelLeft + 16, y + 5, 200, 12,
-                Component.literal("Reserved Trusted Slots: " + perms.reservedSlots()).withStyle(ChatFormatting.WHITE), font));
+        int colW = (panelWidth - 38) / 2;
+        int col1 = panelLeft + 16;
+        int col2 = col1 + colW + 6;
+        addRenderableWidget(new StringWidget(col1, y + 5, Math.max(40, colW - 60), 12,
+                Component.translatable("relaylink.settings.reserved_slots", perms.reservedSlots()).withStyle(ChatFormatting.WHITE), font));
         addRenderableWidget(Button.builder(Component.literal("-"), b -> {
             perms.setReservedSlots(perms.reservedSlots() - 1);
             RelayLinkData.savePermissionsAsync();
             rebuildWidgets();
-        }).bounds(panelLeft + panelWidth - 88, y, 34, 18).build());
+        }).bounds(col1 + colW - 56, y, 26, 18).build());
         addRenderableWidget(Button.builder(Component.literal("+"), b -> {
             perms.setReservedSlots(perms.reservedSlots() + 1);
             RelayLinkData.savePermissionsAsync();
             rebuildWidgets();
-        }).bounds(panelLeft + panelWidth - 50, y, 34, 18).build());
-        y += ROW + 2;
+        }).bounds(col1 + colW - 26, y, 26, 18).build());
 
-        int colW = (panelWidth - 38) / 2;
-        int col1 = panelLeft + 16;
-        int col2 = col1 + colW + 6;
-        toggle(col1, y, colW, "Auto-Accept Trusted", perms.autoAcceptTrusted(), () -> {
-            perms.setAutoAcceptTrusted(!perms.autoAcceptTrusted());
-            RelayLinkData.savePermissionsAsync();
-        });
-        toggle(col2, y, colW, "Auto-Accept Multi-Invite", perms.autoAcceptValidInvites(), () -> {
-            perms.setAutoAcceptValidInvites(!perms.autoAcceptValidInvites());
-            RelayLinkData.savePermissionsAsync();
-        });
+        Permission.Role defRole = perms.defaultInviteRole();
+        addRenderableWidget(Button.builder(
+                        Component.literal("Default Role: ")
+                                .append(Component.literal(defRole.displayName()).withStyle(ChatFormatting.AQUA)),
+                        b -> {
+                            Permission.Role next = perms.defaultInviteRole().nextAssignable();
+                            if (session != null) {
+                                session.applyDefaultInviteRole(next);
+                            } else {
+                                perms.setDefaultInviteRole(next);
+                                RelayLinkData.savePermissionsAsync();
+                            }
+                            inviteRole = next;
+                            rebuildWidgets();
+                        })
+                .bounds(col2, y, colW, 18)
+                .tooltip(Tooltip.create(Component.literal("Role granted by new invites & unused primary invite (Co-Host = OP).")))
+                .build());
+        y += ROW + 2;
+        toggle(col1, y, colW, "relaylink.settings.toggle.auto_trusted", "relaylink.tooltip.auto_trusted",
+                perms.autoAcceptTrusted(), () -> {
+                    perms.setAutoAcceptTrusted(!perms.autoAcceptTrusted());
+                    RelayLinkData.savePermissionsAsync();
+                });
+        toggle(col2, y, colW, "relaylink.settings.toggle.auto_invite", "relaylink.tooltip.auto_invite",
+                perms.autoAcceptValidInvites(), () -> {
+                    perms.setAutoAcceptValidInvites(!perms.autoAcceptValidInvites());
+                    RelayLinkData.savePermissionsAsync();
+                });
         y += ROW;
-        toggle(col1, y, colW, "Allow Direct/LAN", perms.allowDirectConnections(), () -> {
-            perms.setAllowDirectConnections(!perms.allowDirectConnections());
-            RelayLinkData.savePermissionsAsync();
-        });
-        toggle(col2, y, colW, "Guest Auto-Reconnect", perms.autoReconnect(), () -> {
-            perms.setAutoReconnect(!perms.autoReconnect());
-            RelayLinkData.savePermissionsAsync();
-        });
+        toggle(col1, y, colW, "relaylink.settings.toggle.direct", "relaylink.tooltip.direct",
+                perms.allowDirectConnections(), () -> {
+                    perms.setAllowDirectConnections(!perms.allowDirectConnections());
+                    RelayLinkData.savePermissionsAsync();
+                });
+        toggle(col2, y, colW, "relaylink.settings.toggle.auto_reconnect", "relaylink.tooltip.auto_reconnect",
+                perms.autoReconnect(), () -> {
+                    perms.setAutoReconnect(!perms.autoReconnect());
+                    RelayLinkData.savePermissionsAsync();
+                });
         y += ROW;
-        toggle(col1, y, colW, "Whitelist (Friends)", perms.friendOnlyMode(), () -> {
-            perms.setFriendOnlyMode(!perms.friendOnlyMode());
-            RelayLinkData.savePermissionsAsync();
-        });
-        toggle(col2, y, colW, "Allow Rejoin Recovery", perms.allowGuestRejoin(), () -> {
-            perms.setAllowGuestRejoin(!perms.allowGuestRejoin());
-            RelayLinkData.savePermissionsAsync();
-        });
+        toggle(col1, y, colW, "relaylink.settings.toggle.whitelist", "relaylink.tooltip.whitelist",
+                perms.friendOnlyMode(), () -> {
+                    perms.setFriendOnlyMode(!perms.friendOnlyMode());
+                    RelayLinkData.savePermissionsAsync();
+                });
+        toggle(col2, y, colW, "relaylink.settings.toggle.rejoin", "relaylink.tooltip.rejoin",
+                perms.allowGuestRejoin(), () -> {
+                    perms.setAllowGuestRejoin(!perms.allowGuestRejoin());
+                    RelayLinkData.savePermissionsAsync();
+                });
         y += ROW;
-        toggle(col1, y, panelWidth - 32, "Fast P2P (Direct IP in Dialtone — lower ping)", RelayLinkMod.isFastP2pEnabled(), () -> {
-            RelayLinkMod.setFastP2pEnabled(!RelayLinkMod.isFastP2pEnabled());
-        });
+        toggle(col1, y, colW, "relaylink.settings.toggle.fast_p2p", "relaylink.tooltip.fast_p2p",
+                RelayLinkMod.isFastP2pEnabled(), () ->
+                        RelayLinkMod.setFastP2pEnabled(!RelayLinkMod.isFastP2pEnabled()));
+        toggle(col2, y, colW, "relaylink.settings.toggle.adaptive", "relaylink.tooltip.adaptive",
+                RelayLinkData.isAdaptiveDistance(), () ->
+                        RelayLinkData.setAdaptiveDistance(!RelayLinkData.isAdaptiveDistance()));
         y += ROW + 2;
 
         Map<String, HostPermissions.BanEntry> bans = perms.allBans();
         if (!bans.isEmpty()) {
             addRenderableWidget(new StringWidget(panelLeft + 16, y + 3, 200, 12,
-                    Component.literal("Banned (" + bans.size() + ")").withStyle(ChatFormatting.RED), font));
+                    Component.translatable("relaylink.settings.banned", bans.size()).withStyle(ChatFormatting.RED), font));
             y += 18;
             int shown = 0;
             for (HostPermissions.BanEntry ban : bans.values()) {
@@ -757,38 +979,42 @@ public final class RelayLinkScreen extends BaseRelayScreen {
 
         // View & Simulation Distance controls (key for lowering upload bufferbloat ping spikes)
         int vd = RelayLinkData.viewDistance();
+        Tooltip viewTip = Tooltip.create(Component.translatable("relaylink.tooltip.view_dist"));
         addRenderableWidget(new StringWidget(col1, y + 5, colW - 60, 12,
-                Component.literal("View Dist: " + vd).withStyle(ChatFormatting.AQUA), font));
+                Component.translatable("relaylink.settings.view_dist", vd).withStyle(ChatFormatting.AQUA), font));
         addRenderableWidget(Button.builder(Component.literal("-"), b -> {
             if (session != null) session.applyViewDistance(vd - 1);
             else RelayLinkData.setViewDistance(vd - 1);
             rebuildWidgets();
-        }).bounds(col1 + colW - 56, y, 26, 18).build());
+        }).bounds(col1 + colW - 56, y, 26, 18).tooltip(viewTip).build());
         addRenderableWidget(Button.builder(Component.literal("+"), b -> {
             if (session != null) session.applyViewDistance(vd + 1);
             else RelayLinkData.setViewDistance(vd + 1);
             rebuildWidgets();
-        }).bounds(col1 + colW - 26, y, 26, 18).build());
+        }).bounds(col1 + colW - 26, y, 26, 18).tooltip(viewTip).build());
 
         int sd = RelayLinkData.simulationDistance();
+        Tooltip simTip = Tooltip.create(Component.translatable("relaylink.tooltip.sim_dist"));
         addRenderableWidget(new StringWidget(col2, y + 5, colW - 60, 12,
-                Component.literal("Sim Dist: " + sd).withStyle(ChatFormatting.AQUA), font));
+                Component.translatable("relaylink.settings.sim_dist", sd).withStyle(ChatFormatting.AQUA), font));
         addRenderableWidget(Button.builder(Component.literal("-"), b -> {
             if (session != null) session.applySimulationDistance(sd - 1);
             else RelayLinkData.setSimulationDistance(sd - 1);
             rebuildWidgets();
-        }).bounds(col2 + colW - 56, y, 26, 18).build());
+        }).bounds(col2 + colW - 56, y, 26, 18).tooltip(simTip).build());
         addRenderableWidget(Button.builder(Component.literal("+"), b -> {
             if (session != null) session.applySimulationDistance(sd + 1);
             else RelayLinkData.setSimulationDistance(sd + 1);
             rebuildWidgets();
-        }).bounds(col2 + colW - 26, y, 26, 18).build());
+        }).bounds(col2 + colW - 26, y, 26, 18).tooltip(simTip).build());
         y += ROW;
 
         // Compression threshold & Default Gamemode
         int comp = RelayLinkData.compressionThreshold();
-        String compLabel = comp < 0 ? "Off (LAN)" : comp + " B";
-        addRenderableWidget(Button.builder(Component.literal("Compress: " + compLabel), b -> {
+        Component compValue = comp < 0
+                ? Component.translatable("relaylink.settings.compress.off")
+                : Component.literal(comp + " B");
+        addRenderableWidget(Button.builder(Component.translatable("relaylink.settings.compress", compValue), b -> {
             int nextIdx = 0;
             for (int i = 0; i < COMPRESSION_PRESETS.length; i++) {
                 if (COMPRESSION_PRESETS[i] == comp) {
@@ -798,11 +1024,15 @@ public final class RelayLinkScreen extends BaseRelayScreen {
             }
             RelayLinkData.setCompressionThreshold(COMPRESSION_PRESETS[nextIdx]);
             rebuildWidgets();
-        }).bounds(col1, y, colW, 18).build());
+        }).bounds(col1, y, colW, 18)
+                .tooltip(Tooltip.create(Component.translatable("relaylink.tooltip.compress")))
+                .build());
 
         String mode = RelayLinkData.defaultGameMode();
-        String modeLabel = mode.substring(0, 1) + mode.substring(1).toLowerCase(java.util.Locale.ROOT);
-        addRenderableWidget(Button.builder(Component.literal("Mode: " + modeLabel), b -> {
+        String modeLabel = (mode == null || mode.isEmpty())
+                ? "Survival"
+                : mode.substring(0, 1) + mode.substring(1).toLowerCase(Locale.ROOT);
+        addRenderableWidget(Button.builder(Component.translatable("relaylink.settings.mode", modeLabel), b -> {
             int nextIdx = 0;
             for (int i = 0; i < GAMEMODE_PRESETS.length; i++) {
                 if (GAMEMODE_PRESETS[i].equals(mode)) {
@@ -814,44 +1044,53 @@ public final class RelayLinkScreen extends BaseRelayScreen {
             if (session != null) session.applyDefaultGameMode(nextMode);
             else RelayLinkData.setDefaultGameMode(nextMode);
             rebuildWidgets();
-        }).bounds(col2, y, colW, 18).build());
+        }).bounds(col2, y, colW, 18)
+                .tooltip(Tooltip.create(Component.translatable("relaylink.tooltip.gamemode")))
+                .build());
         y += ROW;
 
         // PvP & Auto-Save
-        toggle(col1, y, colW, "PvP", RelayLinkData.isPvpEnabled(), () ->
-                RelayLinkData.setPvpEnabled(!RelayLinkData.isPvpEnabled()));
-        toggle(col2, y, colW, "Auto-Save", RelayLinkData.isAutoSaveEnabled(), () -> {
-            boolean next = !RelayLinkData.isAutoSaveEnabled();
-            if (session != null) session.applyAutoSave(next);
-            else RelayLinkData.setAutoSaveEnabled(next);
-        });
+        toggle(col1, y, colW, "relaylink.settings.toggle.pvp", "relaylink.tooltip.pvp",
+                RelayLinkData.isPvpEnabled(), () ->
+                        RelayLinkData.setPvpEnabled(!RelayLinkData.isPvpEnabled()));
+        toggle(col2, y, colW, "relaylink.settings.toggle.auto_save", "relaylink.tooltip.auto_save",
+                RelayLinkData.isAutoSaveEnabled(), () -> {
+                    boolean next = !RelayLinkData.isAutoSaveEnabled();
+                    if (session != null) session.applyAutoSave(next);
+                    else RelayLinkData.setAutoSaveEnabled(next);
+                });
         y += ROW;
 
         // Online Mode & Hotspot Keep-Alive (60s)
-        toggle(col1, y, colW, "Online Mode", RelayLinkData.isOnlineMode(), () -> {
-            boolean next = !RelayLinkData.isOnlineMode();
-            if (session != null) session.applyOnlineMode(next);
-            else RelayLinkData.setOnlineMode(next);
-        });
-        toggle(col2, y, colW, "Hotspot Keep-Alive", RelayLinkData.isHotspotKeepAlive(), () ->
-                RelayLinkData.setHotspotKeepAlive(!RelayLinkData.isHotspotKeepAlive()));
+        toggle(col1, y, colW, "relaylink.settings.toggle.online_mode", "relaylink.tooltip.online_mode",
+                RelayLinkData.isOnlineMode(), () -> {
+                    boolean next = !RelayLinkData.isOnlineMode();
+                    if (session != null) session.applyOnlineMode(next);
+                    else RelayLinkData.setOnlineMode(next);
+                });
+        toggle(col2, y, colW, "relaylink.settings.toggle.keepalive", "relaylink.tooltip.keepalive",
+                RelayLinkData.isHotspotKeepAlive(), () ->
+                        RelayLinkData.setHotspotKeepAlive(!RelayLinkData.isHotspotKeepAlive()));
         y += ROW;
 
         // Offline Skin Fixer & Clear Cache
-        toggle(col1, y, colW, "Offline Skin Fixer", RelayLinkData.isSkinFixerEnabled(), () ->
-                RelayLinkData.setSkinFixerEnabled(!RelayLinkData.isSkinFixerEnabled()));
-        addRenderableWidget(Button.builder(Component.literal("Clear Skin/UUID Cache"), b -> {
-            io.relaylink.util.UuidFixer.clearCache();
-            io.relaylink.util.SkinFixer.clearCache();
+        toggle(col1, y, colW, "relaylink.settings.toggle.skin_fixer", "relaylink.tooltip.skin_fixer",
+                RelayLinkData.isSkinFixerEnabled(), () ->
+                        RelayLinkData.setSkinFixerEnabled(!RelayLinkData.isSkinFixerEnabled()));
+        addRenderableWidget(Button.builder(Component.translatable("relaylink.settings.clear_cache"), b -> {
+            UuidFixer.clearCache();
+            SkinFixer.clearCache();
             rebuildWidgets();
-        }).bounds(col2, y, colW, 18).build());
+        }).bounds(col2, y, colW, 18)
+                .tooltip(Tooltip.create(Component.translatable("relaylink.tooltip.clear_cache")))
+                .build());
         y += ROW + 2;
 
         if (!RelayLinkData.isOnlineMode()) {
-            wrappedText(Component.literal("Online Mode OFF allows cracked/offline accounts (use Password + Whitelist). Tip: View/Sim 6–8 lowers ping spikes.")
+            wrappedText(Component.translatable("relaylink.settings.tip.offline")
                     .withStyle(ChatFormatting.YELLOW));
         } else {
-            wrappedText(Component.literal("Online Mode ON verifies Mojang accounts. Tip: View/Sim 6–8 & Compress Off (LAN) give lowest latency.")
+            wrappedText(Component.translatable("relaylink.settings.tip.online")
                     .withStyle(ChatFormatting.DARK_GRAY));
         }
     }
@@ -866,13 +1105,16 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         rebuildWidgets();
     }
 
-    private void toggle(int x, int rowY, int w, String label, boolean on, Runnable action) {
-        Component text = Component.literal(label + ": ")
+    private void toggle(int x, int rowY, int w, String labelKey, String tooltipKey, boolean on, Runnable action) {
+        Component text = Component.translatable(labelKey)
+                .append(": ")
                 .append(Component.literal(on ? "ON" : "OFF").withStyle(on ? ChatFormatting.GREEN : ChatFormatting.RED));
         addRenderableWidget(Button.builder(text, b -> {
             action.run();
             rebuildWidgets();
-        }).bounds(x, rowY, w, 18).build());
+        }).bounds(x, rowY, w, 18)
+                .tooltip(Tooltip.create(Component.translatable(tooltipKey)))
+                .build());
     }
 
     // ---- Helpers ----
@@ -897,6 +1139,15 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                 .map(p -> p.getProfile().name()).sorted().toList();
     }
 
+    private static boolean containsIgnoreCase(List<String> list, String target) {
+        for (String s : list) {
+            if (s.equalsIgnoreCase(target)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     public void tick() {
         if (copiedTicks > 0) {
@@ -917,7 +1168,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         h = 31L * h + (worlds != null && worlds.isDone() ? 1L : 0L);
         h = 31L * h + (RelayLinkMod.isCrackedPasswordEnabled() ? 1L : 0L);
         h = 31L * h + Guest.lastRouteLabel().hashCode();
-        h = 31L * h + Long.hashCode(Guest.lastRouteRttMs());
+        h = 31L * h + Long.hashCode(Guest.lastRouteRttMs() / 5L);
         HostSession session = HostSession.current();
         if (session != null) {
             h = 31L * h + session.linkStatus().ordinal();
@@ -931,6 +1182,22 @@ public final class RelayLinkScreen extends BaseRelayScreen {
                 // Quantize TPS/MSPT to avoid thrashing widgets every tick.
                 h = 31L * h + Math.round(session.serverTps());
                 h = 31L * h + (Math.round(session.serverMspt()) / 5);
+            } else if (tab == Tab.INVITES) {
+                List<InviteRecord> active = session.invites.active();
+                h = 31L * h + active.size();
+                h = 31L * h + session.gate.primaryInvite().id.hashCode();
+            } else if (tab == Tab.FRIENDS && minecraft.getConnection() != null) {
+                for (var info : minecraft.getConnection().getOnlinePlayers()) {
+                    h = 31L * h + info.getLatency() / 10;
+                }
+            }
+        }
+        if (tab == Tab.FRIENDS) {
+            h = 31L * h + RelayLinkData.permissions().rolesRevision();
+            List<FriendEntry> fs = RelayLinkData.friends();
+            h = 31L * h + fs.size();
+            for (FriendEntry f : fs) {
+                h = 31L * h + UuidFixer.getCachedAccountType(f.name).ordinal();
             }
         }
         return h;
@@ -951,6 +1218,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         showIdError = false;
         showPassword = false;
         showPasswordError = false;
+        hostFailed = false;
         rebuildWidgets();
     }
 
@@ -991,7 +1259,7 @@ public final class RelayLinkScreen extends BaseRelayScreen {
             addRenderableWidget(Button.builder(Component.literal((page + 1) + "/" + pages + " >"), b -> {
                 page++;
                 rebuildWidgets();
-            }).bounds(panelLeft + panelWidth - 62, panelTop + panelHeight - 24, 52, 18).build());
+            }).bounds(panelLeft + panelWidth - 62, panelTop + panelHeight - 23, 52, 17).build());
         }
         return page * perPage;
     }
@@ -1004,18 +1272,18 @@ public final class RelayLinkScreen extends BaseRelayScreen {
         return Math.max(1, (panelTop + panelHeight - 30 - y) / ROW);
     }
 
-    private static String tabLabel(Tab t) {
+    private static Component tabLabel(Tab t) {
         return switch (t) {
-            case HOST -> "Host";
-            case INVITES -> "Invites";
-            case JOIN -> "Join";
-            case FRIENDS -> "Friends";
-            case PERMS -> "Settings";
+            case HOST -> Component.translatable("relaylink.tab.host");
+            case INVITES -> Component.translatable("relaylink.tab.invites");
+            case JOIN -> Component.translatable("relaylink.tab.join");
+            case FRIENDS -> Component.translatable("relaylink.tab.friends");
+            case PERMS -> Component.translatable("relaylink.tab.perms");
         };
     }
 
     @Override
     public void onClose() {
-        io.relaylink.compat.PlatformCompat.setScreen(minecraft, parent);
+        PlatformCompat.setScreen(minecraft, parent);
     }
 }

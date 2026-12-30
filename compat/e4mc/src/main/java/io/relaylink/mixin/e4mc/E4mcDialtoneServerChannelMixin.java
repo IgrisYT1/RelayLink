@@ -1,5 +1,6 @@
 package io.relaylink.mixin.e4mc;
 
+import io.relaylink.util.MixinHealth;
 import link.e4mc.dialtone.DialtoneServerChannel;
 import link.e4mc.iroh.Endpoint;
 import org.spongepowered.asm.mixin.Mixin;
@@ -25,6 +26,7 @@ public abstract class E4mcDialtoneServerChannelMixin {
 
     @Inject(method = "doClose", at = @At("HEAD"), cancellable = true, require = 0)
     private void relaylink$safeClose(CallbackInfo ci) {
+        MixinHealth.markApplied("e4mc_dialtone_close");
         this.closed = true;
         if (this.endpoint == null) {
             if (this.dispatcher != null) {

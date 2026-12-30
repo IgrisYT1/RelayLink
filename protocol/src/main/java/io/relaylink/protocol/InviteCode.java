@@ -50,13 +50,21 @@ public record InviteCode(
             if (port < 1 || port > 65535) {
                 throw new IllegalArgumentException("Invalid direct port: " + port);
             }
-            // Strip zone id if present and normalize bare IPv6 into bracketed form for safe encoding.
+            // Strip surrounding brackets and zone id before normalizing IPv6 into bracketed form.
+            if (trimmed.startsWith("[")) {
+                trimmed = trimmed.substring(1);
+            }
+            if (trimmed.endsWith("]")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
             int pct = trimmed.indexOf('%');
             if (pct >= 0) {
-                boolean bracketed = trimmed.startsWith("[") && trimmed.endsWith("]");
-                trimmed = trimmed.substring(0, pct) + (bracketed ? "]" : "");
+                trimmed = trimmed.substring(0, pct);
             }
-            if (trimmed.contains(":") && !trimmed.startsWith("[")) {
+            if (trimmed.isEmpty()) {
+                throw new IllegalArgumentException("Direct endpoint host must not be blank");
+            }
+            if (trimmed.contains(":")) {
                 trimmed = "[" + trimmed + "]";
             }
             host = trimmed;
@@ -209,6 +217,9 @@ public record InviteCode(
         for (String part : parts) {
             Matcher cm = CLOUD_PART.matcher(part);
             if (cm.matches()) {
+                if (!cloudDomain.isEmpty()) {
+                    return Optional.empty();
+                }
                 String raw = cm.group(1);
                 if (!raw.contains(":") && !raw.endsWith(CLOUD_SUFFIX) && raw.chars().filter(c -> c == '.').count() <= 1) {
                     cloudDomain = raw + CLOUD_SUFFIX;

@@ -3,11 +3,13 @@ package io.relaylink;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.local.LocalServerChannel;
 import io.relaylink.compat.CloudRelayBridge;
+import io.relaylink.compat.PlatformCompat;
 import io.relaylink.config.RelayLinkData;
 import io.relaylink.mixin.ConnectionListenerAccessor;
 import io.relaylink.mixin.IntegratedServerAccessor;
 import io.relaylink.net.DirectCandidate;
 import io.relaylink.net.PortMapper;
+import io.relaylink.protocol.FriendEntry;
 import io.relaylink.protocol.HostGate;
 import io.relaylink.protocol.HostPermissions;
 import io.relaylink.protocol.InviteCode;
@@ -16,6 +18,8 @@ import io.relaylink.protocol.InviteManager;
 import io.relaylink.protocol.InviteRecord;
 import io.relaylink.protocol.Permission;
 import io.relaylink.protocol.auth.PasswordAuthGate;
+import io.relaylink.util.RelayLinkIo;
+import io.relaylink.util.SkinFixer;
 import java.io.UncheckedIOException;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
@@ -26,13 +30,18 @@ import java.net.SocketException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.HttpUtil;
+import net.minecraft.world.level.GameType;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -50,6 +59,10 @@ public final class HostSession {
     private static final long LOCAL_IP_CACHE_MS = 30_000L;
     private static final int PORT_MAP_LIFETIME_SEC = 3600;
     private static final int PORT_MAP_RENEW_TICKS = 45 * 60 * 20;
+    private static final int PERFORMANCE_CHECK_TICKS = 10 * 20;
+    private static final int HIGH_PING_MS = 200;
+    private static final double HIGH_MSPT_MS = 45.0;
+    private static final double GOOD_MSPT_MS = 38.0;
 
     private static final ExecutorService NET_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "relaylink-net-probe");
@@ -79,8 +92,9 @@ public final class HostSession {
         this.server = server;
         this.permissions = RelayLinkData.permissions();
         this.invites = new InviteManager();
+        String ownerName = server.getSingleplayerProfile() != null ? server.getSingleplayerProfile().name() : "Host";
         this.gate = new HostGate(
-                server.getSingleplayerProfile().name(),
+                ownerName,
                 permissions,
                 invites,
                 RelayLinkData::isTrustedFriend,
@@ -92,6 +106,8 @@ public final class HostSession {
     private void startNetworking(int port) {
         this.publishedPort = port;
         this.sessionTicks = 0;
+        // Re-assert configured Online/Offline mode after publishServer() in case MC resets it.
+        server.setUsesAuthentication(RelayLinkData.isOnlineMode());
         refreshLocalAddress();
         updateDirectRouteSummary();
         applyPlayerCap(permissions.maxPlayers());
@@ -99,6 +115,9 @@ public final class HostSession {
         applySimulationDistance(RelayLinkData.simulationDistance());
         applyDefaultGameMode(RelayLinkData.defaultGameMode());
         applyAutoSave(RelayLinkData.isAutoSaveEnabled());
+        if (RelayLinkData.isSkinFixerEnabled() && server.getSingleplayerProfile() != null) {
+            SkinFixer.prefetchAsync(server.getSingleplayerProfile().name());
+        }
         if (shouldUseCloudRelay()) {
             CloudRelayBridge.activate();
         }
@@ -168,14 +187,16 @@ public final class HostSession {
         if (server == null || server.isPublished()) {
             return false;
         }
+        // Invalidate any delayed teardown from a previous stopHosting() call.
+        HOST_GEN.incrementAndGet();
         int port = HttpUtil.getAvailablePort();
         HostPermissions perms = RelayLinkData.permissions();
         HostSession session = new HostSession(server);
         // Set before publishServer so E4mcSessionMixin allows cloud relay startup only for RelayLink worlds.
         current = session;
         server.setUsesAuthentication(RelayLinkData.isOnlineMode());
-        boolean allowCommands = perms.grantOpToCoHosts();
-        if (!io.relaylink.compat.PlatformCompat.publishServer(server, allowCommands, port)) {
+        // Keep allowCommands=false for general guests; use /relaylink op or Co-Host role for explicit OP.
+        if (!PlatformCompat.publishServer(server, false, port)) {
             server.setUsesAuthentication(true);
             session.destroyPasswordGate();
             current = null;
@@ -190,58 +211,100 @@ public final class HostSession {
         return true;
     }
 
+    private static final AtomicLong HOST_GEN = new AtomicLong();
+
     public static void stopHosting() {
         HostSession session = current;
         if (session == null) {
             return;
         }
+        final long gen = HOST_GEN.incrementAndGet();
         IntegratedServer server = session.server;
-        List<ChannelFuture> channels =
-                ((ConnectionListenerAccessor) server.getConnection()).relaylink$channels();
-        synchronized (channels) {
-            channels.removeIf(opened -> {
-                if (opened.channel() instanceof LocalServerChannel) {
-                    return false;
-                }
-                // Non-blocking close prevents stalling the Minecraft client/UI thread.
-                opened.channel().close();
-                return true;
-            });
-        }
-        CloudRelayBridge.stop();
+        // Stop accepting new joins & destroy invite/password state right away.
+        stopSessionStateOnly(session, false);
         IntegratedServerAccessor access = (IntegratedServerAccessor) server;
         if (access.relaylink$lanPinger() != null) {
             access.relaylink$lanPinger().interrupt();
             access.relaylink$setLanPinger(null);
         }
         access.relaylink$setPublishedPort(-1);
-        stop();
         server.setUsesAuthentication(true);
+
+        // Send readable plain-text disconnect packets BEFORE closing sockets or stopping CloudRelayBridge
+        // so guests cleanly see "Host is offline" instead of raw keys or abrupt connection errors.
+        Component reason = Component.literal("Host is offline — the host stopped sharing this world.");
+        CompletableFuture<Void> disconnected = new CompletableFuture<>();
         server.execute(() -> {
-            Component reason = Component.translatable("relaylink.refused.world_closed");
-            for (ServerPlayer player : List.copyOf(server.getPlayerList().getPlayers())) {
-                if (!server.isSingleplayerOwner(player.nameAndId())) {
-                    player.connection.disconnect(reason);
-                }
+            try {
+                disconnectAllGuestsNow(server, reason);
+            } finally {
+                disconnected.complete(null);
             }
         });
+        disconnected.thenRun(() -> RelayLinkIo.ioWriter().schedule(() -> {
+            // Brief flush window so disconnect packets leave the tunnel before closing it,
+            // scheduled off NET_EXECUTOR so an in-flight PortMapper call cannot delay shutdown.
+            if (HOST_GEN.get() != gen) {
+                return;
+            }
+            closeNetworkChannels(server);
+            CloudRelayBridge.stop();
+        }, 150L, TimeUnit.MILLISECONDS));
+    }
+
+    /** Disconnects all non-owner guests immediately with plain-text reason (call on server thread). */
+    public static void disconnectAllGuestsNow(MinecraftServer server, Component reason) {
+        for (ServerPlayer player : List.copyOf(server.getPlayerList().getPlayers())) {
+            if (!server.isSingleplayerOwner(player.nameAndId())) {
+                try {
+                    player.connection.disconnect(reason);
+                } catch (Throwable ignored) {
+                    // Player already disconnected.
+                }
+            }
+        }
     }
 
     public static void stop() {
+        HOST_GEN.incrementAndGet();
         HostSession session = current;
-        current = null;
         if (session != null) {
+            stopSessionStateOnly(session, true);
+        }
+    }
+
+    private static void stopSessionStateOnly(HostSession session, boolean stopCloudNow) {
+        current = null;
+        if (stopCloudNow) {
             CloudRelayBridge.stop();
-            PortMapper.MappingResult mapping = session.activePortMapping;
-            session.activePortMapping = null;
-            if (mapping != null) {
-                java.util.concurrent.CompletableFuture.runAsync(() -> PortMapper.unmap(mapping), NET_EXECUTOR)
-                        .orTimeout(450, java.util.concurrent.TimeUnit.MILLISECONDS)
-                        .exceptionally(ignored -> null);
+        }
+        PortMapper.MappingResult mapping = session.activePortMapping;
+        session.activePortMapping = null;
+        if (mapping != null) {
+            CompletableFuture.runAsync(() -> PortMapper.unmap(mapping), NET_EXECUTOR)
+                    .orTimeout(450, TimeUnit.MILLISECONDS)
+                    .exceptionally(ignored -> null);
+        }
+        session.destroyPasswordGate();
+        session.gate.close();
+        RelayLinkData.savePermissions();
+    }
+
+    private static void closeNetworkChannels(IntegratedServer server) {
+        try {
+            List<ChannelFuture> channels =
+                    ((ConnectionListenerAccessor) server.getConnection()).relaylink$channels();
+            synchronized (channels) {
+                channels.removeIf(opened -> {
+                    if (opened.channel() instanceof LocalServerChannel) {
+                        return false;
+                    }
+                    opened.channel().close();
+                    return true;
+                });
             }
-            session.destroyPasswordGate();
-            session.gate.close();
-            RelayLinkData.savePermissions();
+        } catch (Throwable ignored) {
+            // Server connection already closed.
         }
     }
 
@@ -275,7 +338,7 @@ public final class HostSession {
     }
 
     public String hostName() {
-        return server.getSingleplayerProfile().name();
+        return server.getSingleplayerProfile() != null ? server.getSingleplayerProfile().name() : "Host";
     }
 
     public int publishedPort() {
@@ -323,11 +386,11 @@ public final class HostSession {
 
     public void applyDefaultGameMode(String modeName) {
         RelayLinkData.setDefaultGameMode(modeName);
-        net.minecraft.world.level.GameType type = switch (RelayLinkData.defaultGameMode()) {
-            case "CREATIVE" -> net.minecraft.world.level.GameType.CREATIVE;
-            case "ADVENTURE" -> net.minecraft.world.level.GameType.ADVENTURE;
-            case "SPECTATOR" -> net.minecraft.world.level.GameType.SPECTATOR;
-            default -> net.minecraft.world.level.GameType.SURVIVAL;
+        GameType type = switch (RelayLinkData.defaultGameMode()) {
+            case "CREATIVE" -> GameType.CREATIVE;
+            case "ADVENTURE" -> GameType.ADVENTURE;
+            case "SPECTATOR" -> GameType.SPECTATOR;
+            default -> GameType.SURVIVAL;
         };
         server.execute(() -> server.setDefaultGameType(type));
     }
@@ -339,7 +402,20 @@ public final class HostSession {
 
     public void applyOnlineMode(boolean enabled) {
         RelayLinkData.setOnlineMode(enabled);
-        server.execute(() -> server.setUsesAuthentication(enabled));
+        server.execute(() -> {
+            server.setUsesAuthentication(enabled);
+            RelayLinkMod.LOGGER.info("RelayLink Online Mode set to {} (usesAuthentication={})",
+                    enabled ? "ON" : "OFF", server.usesAuthentication());
+        });
+    }
+
+    public void applyDefaultInviteRole(Permission.Role role) {
+        if (role == null || role == Permission.Role.OWNER || role == Permission.Role.BANNED) {
+            return;
+        }
+        permissions.setDefaultInviteRole(role);
+        gate.syncPrimaryInviteRole();
+        RelayLinkData.savePermissionsAsync();
     }
 
     public double serverMspt() {
@@ -382,9 +458,52 @@ public final class HostSession {
         return CloudRelayBridge.address();
     }
 
+    private boolean distanceReduced;
+    private int goodLoadChecks;
+    private boolean fastP2pSuggested;
+
+    /** Runs on the server thread. Lowers view/sim distance under server tick pressure, not remote network ping. */
+    private void adaptToServerLoad() {
+        if (current != this) {
+            return;
+        }
+        int worst = 0;
+        ServerPlayer host = null;
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (server.isSingleplayerOwner(player.nameAndId())) {
+                host = player;
+            } else {
+                int ping = player.connection.latency();
+                worst = Math.max(worst, ping);
+                RelayLinkMod.LOGGER.debug("RelayLink ping {}: {} ms",
+                        player.getGameProfile().name(), ping);
+            }
+        }
+        if (worst > HIGH_PING_MS && host != null && !fastP2pSuggested && !RelayLinkData.isFastP2pEnabled()) {
+            fastP2pSuggested = true;
+            host.sendSystemMessage(Component.literal("RelayLink: a friend has high ping. Fast P2P in Settings "
+                    + "may help, but it shares IP addresses with peers."));
+        }
+        double mspt = serverMspt();
+        goodLoadChecks = mspt < GOOD_MSPT_MS ? goodLoadChecks + 1 : 0;
+        boolean enabled = RelayLinkData.isAdaptiveDistance();
+        if (enabled && !distanceReduced && mspt > HIGH_MSPT_MS) {
+            distanceReduced = true;
+            server.getPlayerList().setViewDistance(Math.min(6, RelayLinkData.viewDistance()));
+            server.getPlayerList().setSimulationDistance(Math.min(5, RelayLinkData.simulationDistance()));
+        } else if (distanceReduced && (!enabled || goodLoadChecks >= 3)) {
+            distanceReduced = false;
+            server.getPlayerList().setViewDistance(RelayLinkData.viewDistance());
+            server.getPlayerList().setSimulationDistance(RelayLinkData.simulationDistance());
+        }
+    }
+
     public void tick() {
         CloudRelayBridge.tick(shouldUseCloudRelay());
         sessionTicks++;
+        if (sessionTicks % PERFORMANCE_CHECK_TICKS == 0) {
+            server.execute(this::adaptToServerLoad);
+        }
         if (sessionTicks % PORT_MAP_RENEW_TICKS == 0 && permissions.allowDirectConnections() && cachedPublicIpv4 == null) {
             scheduleTcpPortMap(publishedPort);
         }
@@ -440,12 +559,17 @@ public final class HostSession {
             return;
         }
         gate.forget(name);
+        Component msg = Component.literal(reason == null || reason.isBlank()
+                ? "You were kicked from this world by the host."
+                : reason);
         server.execute(() -> {
             ServerPlayer player = server.getPlayerList().getPlayerByName(name);
             if (player != null && !server.isSingleplayerOwner(player.nameAndId())) {
-                player.connection.disconnect(reason == null || reason.isBlank()
-                        ? Component.translatable("relaylink.refused.kicked")
-                        : Component.literal(reason));
+                try {
+                    player.connection.disconnect(msg);
+                } catch (Throwable ignored) {
+                    // Player already disconnected.
+                }
             }
         });
     }
@@ -456,6 +580,7 @@ public final class HostSession {
         }
         String finalReason = reason == null || reason.isBlank() ? "Banned by host" : reason;
         permissions.ban(name, finalReason, 0L);
+        gate.deny(name);
         RelayLinkData.savePermissionsAsync();
         kick(name, "You were banned from this world: " + finalReason);
     }
@@ -466,15 +591,146 @@ public final class HostSession {
     }
 
     public void setPlayerRole(String name, Permission.Role role) {
-        if (name == null || isOwner(name)) {
+        if (name == null || role == null || isOwner(name)) {
             return;
         }
+        Permission.Role previous = permissions.roleOf(name);
         permissions.setRole(name, role);
+        syncFriendStatusForRole(name, role);
+        if (permissions.grantOpToCoHosts()) {
+            if (role == Permission.Role.CO_HOST && previous != Permission.Role.CO_HOST) {
+                grantOp(name, false);
+            } else if (previous == Permission.Role.CO_HOST && role != Permission.Role.CO_HOST) {
+                revokeOp(name, false);
+            }
+        }
         RelayLinkData.savePermissionsAsync();
     }
 
+    /** Grants Minecraft operator permissions to an online player (singleplayer owner already has OP). */
+    public void grantOp(String name, boolean reportIfOffline) {
+        if (name == null || name.isBlank()) {
+            return;
+        }
+        server.execute(() -> {
+            ServerPlayer player = server.getPlayerList().getPlayerByName(name);
+            if (player == null) {
+                if (reportIfOffline) {
+                    RelayLinkMod.LOGGER.debug("RelayLink: cannot OP offline player {}", name);
+                }
+                return;
+            }
+            if (server.isSingleplayerOwner(player.nameAndId())) {
+                return;
+            }
+            server.getPlayerList().op(player.nameAndId());
+            RelayLinkMod.LOGGER.info("RelayLink granted OP to {}", player.getGameProfile().name());
+        });
+    }
+
+    /** Revokes Minecraft operator permissions from an online non-owner player. */
+    public void revokeOp(String name, boolean reportIfOffline) {
+        if (name == null || name.isBlank() || isOwner(name)) {
+            return;
+        }
+        server.execute(() -> {
+            ServerPlayer player = server.getPlayerList().getPlayerByName(name);
+            if (player == null) {
+                if (reportIfOffline) {
+                    RelayLinkMod.LOGGER.debug("RelayLink: cannot DEOP offline player {}", name);
+                }
+                return;
+            }
+            if (!server.isSingleplayerOwner(player.nameAndId())) {
+                server.getPlayerList().deop(player.nameAndId());
+                RelayLinkMod.LOGGER.info("RelayLink revoked OP from {}", player.getGameProfile().name());
+            }
+        });
+    }
+
+    public boolean isPlayerOp(String name) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        ServerPlayer player = server.getPlayerList().getPlayerByName(name);
+        return player != null && server.getPlayerList().isOp(player.nameAndId());
+    }
+
+    public boolean isPlayerOnline(String name) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        return server.getPlayerList().getPlayerByName(name) != null;
+    }
+
+    /** Automatically restores OP on join for Co-Hosts when grantOpToCoHosts is enabled. */
+    public void syncOpForJoin(ServerPlayer player) {
+        if (player == null || server.isSingleplayerOwner(player.nameAndId())) {
+            return;
+        }
+        if (permissions.grantOpToCoHosts()
+                && permissions.roleOf(player.getGameProfile().name()) == Permission.Role.CO_HOST) {
+            server.getPlayerList().op(player.nameAndId());
+        }
+    }
+
+    /** Keeps FriendEntry TRUSTED status aligned with player role changes so auto-accept matches the displayed role. */
+    public static void syncFriendStatusForRole(String name, Permission.Role role) {
+        if (name == null || name.isBlank() || role == null || role == Permission.Role.BANNED) {
+            return;
+        }
+        for (FriendEntry entry : RelayLinkData.friends()) {
+            if (entry.name.equalsIgnoreCase(name)) {
+                if (entry.isBlocked()) {
+                    return;
+                }
+                if (role.isAtLeast(Permission.Role.TRUSTED) && !entry.isTrusted()) {
+                    RelayLinkData.setFriendStatus(entry.name, FriendEntry.Status.TRUSTED);
+                } else if (!role.isAtLeast(Permission.Role.TRUSTED) && entry.isTrusted()) {
+                    RelayLinkData.setFriendStatus(entry.name, FriendEntry.Status.FRIEND);
+                }
+                return;
+            }
+        }
+    }
+
+    /** Keeps HostPermissions role and OP status aligned when friend status changes via Trust/Block buttons or commands. */
+    public static void syncRoleForFriendStatus(String name, FriendEntry.Status status, @Nullable HostSession session) {
+        if (name == null || name.isBlank() || status == null) {
+            return;
+        }
+        if (session != null && session.isOwner(name)) {
+            return;
+        }
+        HostPermissions perms = RelayLinkData.permissions();
+        Permission.Role currentRole = perms.roleOf(name);
+        if (currentRole == Permission.Role.OWNER || currentRole == Permission.Role.BANNED) {
+            return;
+        }
+        if (status == FriendEntry.Status.TRUSTED && currentRole.rank() < Permission.Role.TRUSTED.rank()) {
+            if (session != null) {
+                session.setPlayerRole(name, Permission.Role.TRUSTED);
+            } else {
+                perms.setRole(name, Permission.Role.TRUSTED);
+                RelayLinkData.savePermissionsAsync();
+            }
+        } else if (status == FriendEntry.Status.BLOCKED) {
+            if (session != null) {
+                session.revokeOp(name, false);
+                session.setPlayerRole(name, Permission.Role.GUEST);
+                session.kick(name, "You have been blocked by the host.");
+            } else {
+                perms.setRole(name, Permission.Role.GUEST);
+                RelayLinkData.savePermissionsAsync();
+            }
+        }
+    }
+
     public boolean isOwner(String name) {
-        return name != null && server.getSingleplayerProfile().name().equalsIgnoreCase(name);
+        if (name == null || server.getSingleplayerProfile() == null) {
+            return false;
+        }
+        return server.getSingleplayerProfile().name().equalsIgnoreCase(name);
     }
 
     public static String localAddress() {

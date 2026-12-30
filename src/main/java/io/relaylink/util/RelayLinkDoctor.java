@@ -1,5 +1,6 @@
 package io.relaylink.util;
 
+import io.relaylink.Guest;
 import io.relaylink.HostSession;
 import io.relaylink.compat.CloudRelayBridge;
 import io.relaylink.config.RelayLinkData;
@@ -9,6 +10,7 @@ import java.net.NetworkInterface;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -29,12 +31,12 @@ public final class RelayLinkDoctor {
         sb.append("Hosting active: ").append(session != null).append('\n');
         if (session != null) {
             sb.append("Players: ").append(session.onlinePlayerCount()).append('/').append(session.maxPlayers()).append('\n');
-            sb.append(String.format(java.util.Locale.ROOT, "Performance: %.1f TPS (%.1f mspt)\n",
+            sb.append(String.format(Locale.ROOT, "Performance: %.1f TPS (%.1f mspt)\n",
                     session.serverTps(), session.serverMspt()));
             sb.append("Link status: ").append(session.linkStatus()).append('\n');
             sb.append("Direct routes: ").append(session.directRouteSummary()).append('\n');
         }
-        String guestRoute = io.relaylink.Guest.lastRouteSummary();
+        String guestRoute = Guest.lastRouteSummary();
         if (!guestRoute.isEmpty()) {
             sb.append("Last guest route: ").append(guestRoute).append('\n');
         }
@@ -46,13 +48,20 @@ public final class RelayLinkDoctor {
                 .append('\n');
         sb.append("Password protection: ").append(RelayLinkData.isPasswordActive() ? "ON" : "OFF").append('\n');
         sb.append("Cloud relay available: ").append(CloudRelayBridge.isAvailable())
-                .append(" (status=").append(CloudRelayBridge.status()).append(")\n");
+                .append(" (status=").append(CloudRelayBridge.status());
+        if (CloudRelayBridge.status() == CloudRelayBridge.Status.OFFLINE && CloudRelayBridge.retryAttempt() > 0) {
+            sb.append(", retry #").append(CloudRelayBridge.retryAttempt())
+                    .append(" in ").append(CloudRelayBridge.retryCountdownSeconds()).append('s');
+        }
+        sb.append(")\n");
         String addr = CloudRelayBridge.address();
         if (addr != null) {
             sb.append("Cloud relay address: ").append(addr).append('\n');
         }
+        sb.append("Active optimizations: ").append(MixinHealth.summary()).append('\n');
         sb.append("Caches: UUID=").append(UuidFixer.cacheSize())
-                .append(", Skins=").append(SkinFixer.cacheSize()).append('\n');
+                .append(", Skins=").append(SkinFixer.cacheSize())
+                .append(" (overrides=").append(SkinFixer.overrideCount()).append(")\n");
 
         List<String> globalIpv6 = new ArrayList<>();
         List<String> siteIpv4 = new ArrayList<>();

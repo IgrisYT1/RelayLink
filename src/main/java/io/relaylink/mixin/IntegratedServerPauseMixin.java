@@ -2,6 +2,7 @@ package io.relaylink.mixin;
 
 import io.relaylink.HostSession;
 import io.relaylink.RelayLinkMod;
+import io.relaylink.util.MixinHealth;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.server.IntegratedServer;
 import org.spongepowered.asm.mixin.Mixin;
@@ -26,6 +27,7 @@ public class IntegratedServerPauseMixin {
             require = 0
     )
     private boolean relaylink$keepHostedWorldTicking(Minecraft minecraft) {
+        MixinHealth.markApplied("pause_free");
         try {
             if (HostSession.current() != null) {
                 if (!relaylink$pauseNoticeShown) {

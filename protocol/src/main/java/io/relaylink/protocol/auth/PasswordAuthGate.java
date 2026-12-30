@@ -125,6 +125,17 @@ public final class PasswordAuthGate {
         }
         if (failures.size() > MAX_TRACKED_PEERS) {
             failures.entrySet().removeIf(e -> now - e.getValue().windowStartMs > WINDOW_MS * 2);
+            if (failures.size() > MAX_TRACKED_PEERS * 2) {
+                int toDrop = failures.size() - MAX_TRACKED_PEERS;
+                var it = failures.entrySet().iterator();
+                while (it.hasNext() && toDrop > 0) {
+                    Map.Entry<String, Attempts> e = it.next();
+                    if (!key.equals(e.getKey())) {
+                        it.remove();
+                        toDrop--;
+                    }
+                }
+            }
         }
     }
 

@@ -10,9 +10,12 @@ import io.relaylink.config.RelayLinkData;
 import io.relaylink.protocol.BrandConfig;
 import io.relaylink.protocol.FriendEntry;
 import io.relaylink.protocol.Permission;
+import io.relaylink.ui.BaseRelayScreen;
 import io.relaylink.ui.RelayLinkScreen;
 import io.relaylink.util.RelayLinkDoctor;
+import io.relaylink.util.SkinFixer;
 import io.relaylink.util.UuidFixer;
+import java.util.Locale;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -29,11 +32,13 @@ import net.minecraft.client.gui.components.SpriteIconButton;
 import net.minecraft.client.gui.components.WidgetSprites;
 import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.screens.PauseScreen;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.resources.Identifier;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,8 +59,8 @@ public final class RelayLinkMod implements ClientModInitializer {
 
     private static boolean hostNextWorld;
     private static int lastMenuPending = -1;
-    private static net.minecraft.client.gui.screens.@org.jspecify.annotations.Nullable Screen lastMenuScreen;
-    private static @org.jspecify.annotations.Nullable Button lastMenuButton;
+    private static @Nullable Screen lastMenuScreen;
+    private static @Nullable Button lastMenuButton;
 
     public static boolean isCrackedPasswordEnabled() {
         return RelayLinkData.isPasswordActive();
@@ -116,12 +121,20 @@ public final class RelayLinkMod implements ClientModInitializer {
 
         ServerTickEvents.END_SERVER_TICK.register(server -> LoginGate.tick());
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            if (HostSession.current() != null) {
+                HostSession.disconnectAllGuestsNow(server,
+                        Component.literal("Host is offline — the host closed this world."));
+            }
             HostSession.stop();
             LoginGate.clear();
         });
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
-            if (HostSession.current() != null && !server.isSingleplayerOwner(handler.player.nameAndId())) {
-                RelayLinkData.recordFriendJoin(handler.player.getGameProfile().name());
+            HostSession active = HostSession.current();
+            if (active != null && !server.isSingleplayerOwner(handler.player.nameAndId())) {
+                String playerName = handler.player.getGameProfile().name();
+                RelayLinkData.recordFriendJoin(playerName);
+                HostSession.syncFriendStatusForRole(playerName, active.permissions.roleOf(playerName));
+                active.syncOpForJoin(handler.player);
             }
         });
 
@@ -134,7 +147,7 @@ public final class RelayLinkMod implements ClientModInitializer {
                 session.tick();
             }
             // Live-update alert badge if a player knocks while PauseScreen/TitleScreen is already open.
-            net.minecraft.client.gui.screens.Screen currentScreen = PlatformCompat.getScreen(client);
+            Screen currentScreen = PlatformCompat.getScreen(client);
             if (currentScreen != null && currentScreen == lastMenuScreen && lastMenuButton != null) {
                 int pending = session != null ? session.gate.pending().size() : 0;
                 if (pending != lastMenuPending) {
@@ -159,8 +172,7 @@ public final class RelayLinkMod implements ClientModInitializer {
         registerCommands();
     }
 
-    private static Button createRelayLinkButton(
-            Minecraft client, net.minecraft.client.gui.screens.Screen screen, int width, int height) {
+    private static Button createRelayLinkButton(Minecraft client, Screen screen, int width, int height) {
         HostSession session = HostSession.current();
         int pending = session != null ? session.gate.pending().size() : 0;
         int btnWidth = 20;
@@ -202,14 +214,21 @@ public final class RelayLinkMod implements ClientModInitializer {
                         .then(literal("trust").then(argument("name", StringArgumentType.word()).executes(c -> {
                             String name = StringArgumentType.getString(c, "name");
                             RelayLinkData.upsertFriend(name, FriendEntry.Status.TRUSTED);
+                            HostSession.syncRoleForFriendStatus(name, FriendEntry.Status.TRUSTED, HostSession.current());
                             answer(name, true);
                             feedback("Trusted & accepted " + name);
                             return 1;
                         })))
                         .then(literal("kick").then(argument("name", StringArgumentType.word()).executes(c -> {
                             HostSession s = HostSession.current();
+                            String name = StringArgumentType.getString(c, "name");
                             if (s != null) {
-                                s.kick(StringArgumentType.getString(c, "name"), "Removed by host");
+                                if (s.isOwner(name)) {
+                                    feedback("You cannot kick the world owner.");
+                                    return 0;
+                                }
+                                s.kick(name, "You were kicked from this world by the host.");
+                                feedback("Kicked " + name);
                             }
                             return 1;
                         })))
@@ -255,7 +274,12 @@ public final class RelayLinkMod implements ClientModInitializer {
                                 .then(argument("name", StringArgumentType.word())
                                         .then(argument("role", StringArgumentType.word()).executes(c -> {
                                             String name = StringArgumentType.getString(c, "name");
-                                            Permission.Role role = Permission.Role.fromName(StringArgumentType.getString(c, "role"));
+                                            String rawRole = StringArgumentType.getString(c, "role");
+                                            Permission.Role role = Permission.Role.parseOptional(rawRole);
+                                            if (role == null || role == Permission.Role.OWNER) {
+                                                feedback("Unknown role '" + rawRole + "'. Use: guest, member, trusted, mod, cohost, or banned.");
+                                                return 0;
+                                            }
                                             HostSession s = HostSession.current();
                                             if (s != null) {
                                                 if (s.isOwner(name)) {
@@ -265,11 +289,50 @@ public final class RelayLinkMod implements ClientModInitializer {
                                                 s.setPlayerRole(name, role);
                                             } else {
                                                 RelayLinkData.permissions().setRole(name, role);
+                                                HostSession.syncFriendStatusForRole(name, role);
                                                 RelayLinkData.savePermissionsAsync();
                                             }
                                             feedback("Set " + name + " role to " + role.displayName());
                                             return 1;
                                         }))))
+                        .then(literal("op").then(argument("name", StringArgumentType.word()).executes(c -> {
+                            HostSession s = HostSession.current();
+                            String name = StringArgumentType.getString(c, "name");
+                            if (s == null) {
+                                feedback("Start hosting first to manage OP.");
+                                return 0;
+                            }
+                            if (s.isOwner(name)) {
+                                feedback(name + " is already the world owner.");
+                                return 0;
+                            }
+                            if (!s.isPlayerOnline(name)) {
+                                feedback(name + " must be online to grant OP (or set their role to Co-Host).");
+                                return 0;
+                            }
+                            s.grantOp(name, true);
+                            feedback("Granted OP to " + name);
+                            return 1;
+                        })))
+                        .then(literal("deop").then(argument("name", StringArgumentType.word()).executes(c -> {
+                            HostSession s = HostSession.current();
+                            String name = StringArgumentType.getString(c, "name");
+                            if (s == null) {
+                                feedback("Start hosting first to manage OP.");
+                                return 0;
+                            }
+                            if (s.isOwner(name)) {
+                                feedback("Cannot remove OP from the world owner.");
+                                return 0;
+                            }
+                            if (!s.isPlayerOnline(name)) {
+                                feedback(name + " must be online to revoke OP.");
+                                return 0;
+                            }
+                            s.revokeOp(name, true);
+                            feedback("Revoked OP from " + name);
+                            return 1;
+                        })))
                         .then(literal("password")
                                 .then(literal("on").executes(c -> {
                                     if (RelayLinkData.password().isEmpty()) {
@@ -321,7 +384,7 @@ public final class RelayLinkMod implements ClientModInitializer {
                         .then(literal("route").executes(c -> {
                             HostSession s = HostSession.current();
                             if (s != null) {
-                                String perf = String.format(java.util.Locale.ROOT, "%.1f TPS (%.1fms)",
+                                String perf = String.format(Locale.ROOT, "%.1f TPS (%.1fms)",
                                         s.serverTps(), s.serverMspt());
                                 feedback("Host: " + s.directRouteSummary()
                                         + " | " + perf
@@ -340,9 +403,43 @@ public final class RelayLinkMod implements ClientModInitializer {
                                     feedback("UUID for " + name + ": " + uuid));
                             return 1;
                         })))
+                        .then(literal("skin")
+                                .then(literal("set")
+                                        .then(argument("player", StringArgumentType.word())
+                                                .then(argument("mojangName", StringArgumentType.word()).executes(c -> {
+                                                    String player = StringArgumentType.getString(c, "player");
+                                                    String mojangName = StringArgumentType.getString(c, "mojangName");
+                                                    if (!SkinFixer.setOverride(player, mojangName)) {
+                                                        feedback("Invalid Minecraft username(s). Use 1-16 letters, numbers, or underscores.");
+                                                        return 0;
+                                                    }
+                                                    feedback("Mapped " + player + "'s skin to " + mojangName + ". Rejoin to see it live!");
+                                                    return 1;
+                                                }))))
+                                .then(literal("clear")
+                                        .then(argument("player", StringArgumentType.word()).executes(c -> {
+                                            String player = StringArgumentType.getString(c, "player");
+                                            if (SkinFixer.clearOverride(player)) {
+                                                feedback("Cleared skin override for " + player + ". Rejoin to apply.");
+                                                return 1;
+                                            }
+                                            feedback("No skin override was set for " + player + ".");
+                                            return 0;
+                                        })))
+                                .then(literal("list").executes(c -> {
+                                    var overrides = SkinFixer.allOverrides();
+                                    if (overrides.isEmpty()) {
+                                        feedback("No custom skin overrides configured.");
+                                    } else {
+                                        feedback("Skin overrides (" + overrides.size() + "):");
+                                        overrides.forEach((player, mojangName) ->
+                                                feedback("  " + player + " -> " + mojangName));
+                                    }
+                                    return 1;
+                                })))
                         .then(literal("clearcache").executes(c -> {
                             int uuids = UuidFixer.clearCache();
-                            int skins = io.relaylink.util.SkinFixer.clearCache();
+                            int skins = SkinFixer.clearCache();
                             feedback("Cleared " + uuids + " UUID and " + skins + " skin cache entries.");
                             return 1;
                         }))
@@ -388,7 +485,7 @@ public final class RelayLinkMod implements ClientModInitializer {
             PlatformCompat.showToast(client, REQUEST_TOAST,
                     Component.literal(BrandConfig.BRAND_NAME),
                     Component.translatable("relaylink.request.toast", name));
-            io.relaylink.ui.BaseRelayScreen.playNotificationSound(client);
+            BaseRelayScreen.playNotificationSound(client);
         });
     }
 

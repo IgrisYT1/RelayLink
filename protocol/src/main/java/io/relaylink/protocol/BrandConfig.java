@@ -10,7 +10,7 @@ public final class BrandConfig {
     public static final String YOUTUBE_URL = "https://youtube.com/@igrisyt";
     public static final String INSTAGRAM_URL = "https://www.instagram.com/igrisyt1";
     public static final String MOD_ID = "relaylink";
-    public static final String MOD_VERSION = "3.0.0";
+    public static final String MOD_VERSION = "3.0.1";
     public static final String INVITE_PREFIX = "RL-";
 
     public static final int LOGIN_PROTOCOL_VERSION = 2;

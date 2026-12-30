@@ -1,18 +1,21 @@
 package io.relaylink;
-import io.relaylink.mixin.LoginListenerAccessor;
 
 import io.relaylink.compat.PlatformCompat;
 import io.relaylink.config.RelayLinkData;
-import io.relaylink.mixin.ConnectScreenAccessor;
+import io.relaylink.mixin.LoginListenerAccessor;
 import io.relaylink.protocol.BrandConfig;
 import io.relaylink.protocol.HostGate;
 import io.relaylink.protocol.HostGate.Decision;
 import io.relaylink.protocol.auth.PasswordAuthGate;
 import io.relaylink.protocol.auth.PasswordHandshake;
+import io.relaylink.util.SkinFixer;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.fabricmc.fabric.api.networking.v1.ServerLoginConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerLoginNetworking;
@@ -33,6 +36,7 @@ public final class LoginGate {
 
     private static final int KEEP_ALIVE_TICKS = 5 * 20;
     private static final int GIVE_UP_TICKS = 5 * 60 * 20;
+    private static final long SKIN_WAIT_MS = 1_500L;
 
     private static final Map<ServerLoginPacketListenerImpl, Knock> KNOCKS = new ConcurrentHashMap<>();
 
@@ -45,16 +49,19 @@ public final class LoginGate {
         final byte[] nonce = HostGate.newNonce();
         final @Nullable PasswordAuthGate passwordGate;
         final @Nullable byte[] passwordNonce;
+        final @Nullable CompletableFuture<?> skinFuture;
         final CompletableFuture<Void> entry = new CompletableFuture<>();
         final AtomicInteger ticksWaiting = new AtomicInteger();
         volatile @Nullable CompletableFuture<Decision> request;
 
-        Knock(HostGate gate, String name, String peerKey, @Nullable PasswordAuthGate passwordGate) {
+        Knock(HostGate gate, String name, String peerKey,
+                @Nullable PasswordAuthGate passwordGate, @Nullable CompletableFuture<?> skinFuture) {
             this.gate = gate;
             this.name = name;
             this.peerKey = peerKey;
             this.passwordGate = passwordGate;
             this.passwordNonce = passwordGate != null ? PasswordHandshake.newNonce() : null;
+            this.skinFuture = skinFuture;
         }
     }
 
@@ -63,6 +70,10 @@ public final class LoginGate {
             LoginListenerAccessor access = (LoginListenerAccessor) login;
             HostSession session = HostSession.current();
             if (access.relaylink$connection().isMemoryConnection()) {
+                if (RelayLinkData.isSkinFixerEnabled()) {
+                    // Warm the host's own skin cache for offline-mode hosting (non-blocking).
+                    SkinFixer.prefetchAsync(access.relaylink$name());
+                }
                 return;
             }
             if (session == null) {
@@ -72,11 +83,11 @@ public final class LoginGate {
                 }
                 return;
             }
-            if (RelayLinkData.isSkinFixerEnabled()) {
-                io.relaylink.util.SkinFixer.prefetchAsync(access.relaylink$name());
-            }
+            CompletableFuture<?> skinFuture = RelayLinkData.isSkinFixerEnabled()
+                    ? SkinFixer.prefetchAsync(access.relaylink$name())
+                    : null;
             String peerKey = remotePeerKey(access);
-            Knock knock = new Knock(session.gate, access.relaylink$name(), peerKey, session.passwordGate());
+            Knock knock = new Knock(session.gate, access.relaylink$name(), peerKey, session.passwordGate(), skinFuture);
             KNOCKS.put(login, knock);
             synchronizer.waitFor(knock.entry);
             FriendlyByteBuf buf = PlatformCompat.createBuf();
@@ -125,8 +136,8 @@ public final class LoginGate {
 
     private static String remotePeerKey(LoginListenerAccessor access) {
         try {
-            java.net.SocketAddress addr = access.relaylink$connection().getRemoteAddress();
-            if (addr instanceof java.net.InetSocketAddress inet && inet.getAddress() != null) {
+            SocketAddress addr = access.relaylink$connection().getRemoteAddress();
+            if (addr instanceof InetSocketAddress inet && inet.getAddress() != null) {
                 return "ip:" + inet.getAddress().getHostAddress();
             }
             if (addr != null) {
@@ -176,7 +187,14 @@ public final class LoginGate {
             KNOCKS.remove(login);
             if (decision == Decision.ALLOWED) {
                 RelayLinkData.savePermissionsAsync();
-                knock.entry.complete(null);
+                CompletableFuture<?> skinFuture = knock.skinFuture;
+                if (skinFuture != null && !skinFuture.isDone()) {
+                    // Wait briefly (non-blocking) so Mojang skins show on the very first join too.
+                    skinFuture.orTimeout(SKIN_WAIT_MS, TimeUnit.MILLISECONDS)
+                            .whenComplete((ignored, err) -> knock.entry.complete(null));
+                } else {
+                    knock.entry.complete(null);
+                }
             } else {
                 login.disconnect(refusal(decision));
             }
@@ -193,7 +211,7 @@ public final class LoginGate {
             if (waited >= GIVE_UP_TICKS) {
                 KNOCKS.remove(login);
                 knock.gate.cancel(knock.name, knock.request);
-                login.disconnect(Component.translatable("relaylink.refused.no_answer"));
+                login.disconnect(Component.literal("The host did not respond in time."));
             } else if (waited % KEEP_ALIVE_TICKS == 0) {
                 sendWaiting(login);
             }
@@ -213,6 +231,25 @@ public final class LoginGate {
     }
 
     private static Component refusal(Decision decision) {
-        return Component.translatable("relaylink.refused." + decision.name().toLowerCase(Locale.ROOT));
+        // Always send self-contained literal text so guests never see raw translation keys.
+        String message = switch (decision) {
+            case ALLOWED -> "Allowed.";
+            case DENIED -> "The host declined your join request.";
+            case WRONG_ID -> "Invalid invite code. Ask the host for a valid RelayLink invite.";
+            case ID_USED -> "This invite code was already used or revoked.";
+            case INVITE_EXPIRED -> "This invite code has expired.";
+            case INVITE_WRONG_RECIPIENT -> "This invite code is locked to a different friend.";
+            case NAME_TAKEN -> "That player name is already online in this world.";
+            case SERVER_FULL -> "This world has reached its player capacity limit.";
+            case BANNED -> "You are banned from this host's world.";
+            case BLOCKED -> "The host has blocked your account from joining.";
+            case WORLD_CLOSED -> "Host is offline — the host stopped sharing this world.";
+            case REPLACED -> "Replaced by a newer join request under your name.";
+            case RATE_LIMITED -> "Too many join attempts. Wait a minute and try again.";
+            case PASSWORD_REQUIRED -> "This world is password-protected. Enter the password in RelayLink > Join.";
+            case WRONG_PASSWORD -> "Incorrect world password. Double-check and try again.";
+            case PASSWORD_RATE_LIMITED -> "Too many wrong password attempts. Wait a minute and try again.";
+        };
+        return Component.literal(message);
     }
 }

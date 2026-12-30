@@ -2,6 +2,7 @@ package io.relaylink.mixin;
 
 import io.relaylink.HostSession;
 import io.relaylink.config.RelayLinkData;
+import io.relaylink.util.MixinHealth;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.Constant;
@@ -17,6 +18,7 @@ public abstract class KeepAliveTimeoutMixin {
 
     @ModifyConstant(method = "keepConnectionAlive", constant = @Constant(longValue = 15_000L), require = 0)
     private long relaylink$extendKeepAliveTimeout(long original) {
+        MixinHealth.markApplied("keepalive_timeout");
         if (HostSession.current() != null && RelayLinkData.isHotspotKeepAlive()) {
             return RELAYLINK$HOTSPOT_TIMEOUT_MS;
         }

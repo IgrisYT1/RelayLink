@@ -1,6 +1,11 @@
 .gradle/
 build/
-protocol/build/
 dist/
-*.jar
-!gradle/wrapper/gradle-wrapper.jar
+run/
+.idea/
+.vscode/
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+config/relaylink*.json

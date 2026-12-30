@@ -2,6 +2,7 @@ package io.relaylink.mixin;
 
 import io.relaylink.HostSession;
 import io.relaylink.config.RelayLinkData;
+import io.relaylink.util.MixinHealth;
 import net.minecraft.server.MinecraftServer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -16,6 +17,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 public abstract class ServerCompressionMixin {
     @Inject(method = "getCompressionThreshold", at = @At("HEAD"), cancellable = true, require = 0)
     private void relaylink$applyCompressionThreshold(CallbackInfoReturnable<Integer> cir) {
+        MixinHealth.markApplied("server_compression");
         if (HostSession.current() != null) {
             cir.setReturnValue(RelayLinkData.compressionThreshold());
         }

@@ -23,6 +23,8 @@ public final class InviteManager {
         WRONG_RECIPIENT
     }
 
+    private static final int MAX_STORED_INVITES = 256;
+
     private final Map<String, InviteRecord> byId = new LinkedHashMap<>();
 
     public synchronized InviteRecord create(
@@ -33,6 +35,9 @@ public final class InviteManager {
             Permission.Role grantedRole,
             String targetFriend) {
         long now = System.currentTimeMillis();
+        if (byId.size() >= MAX_STORED_INVITES) {
+            pruneOldestInactiveLocked(now);
+        }
         long expires = ttlMs > 0 ? now + ttlMs : 0L;
         String id = UUID.randomUUID().toString().substring(0, 8);
         String secret = InviteCode.newSecret();
@@ -40,6 +45,17 @@ public final class InviteManager {
                 id, secret, label, createdBy, now, expires, maxUses, grantedRole, targetFriend);
         byId.put(id, record);
         return record;
+    }
+
+    private void pruneOldestInactiveLocked(long now) {
+        int targetRemove = Math.max(1, byId.size() - MAX_STORED_INVITES + 32);
+        var it = byId.entrySet().iterator();
+        while (it.hasNext() && targetRemove > 0) {
+            if (!it.next().getValue().isActive(now)) {
+                it.remove();
+                targetRemove--;
+            }
+        }
     }
 
     public synchronized InviteRecord createSingleUse(String createdBy, Permission.Role role) {
